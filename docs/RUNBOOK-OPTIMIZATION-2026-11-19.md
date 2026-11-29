@@ -1407,10 +1407,12 @@ node tests/api-line-audit-check.js        # API_LINE_AUDIT_OK pass=14 fail=0
 | Docs | `DOCS_CURRENT_OK` 14/14; docs slice committed + pushed |
 | Package / quality | `PACKAGE_INSTALL_OK`; `QUALITY_EVAL_OK` 30/30 |
 | Client / vhost | `CLIENT_E2E_OK pass=21 fail=0`; `VHOST_TRUTH_OK pass=27 fail=0 skip=0` |
-| Live | `GET /health` 200, version 3.2.1, 591 models, 9 agents; source == dist `45582d63e7a3` |
+| Live | `GET /health` 200, version 3.2.1, **591 models at gate time** (621 on 2026-11-29 after catalog growth), 9 agents; source == dist `45582d63e7a3` |
 | Evidence | `docs/evidence/release-2026-11-26/release-ready.txt` sha256 `6966adf6e806…` |
 
 **Gate:** `node tests/release-ready-check.js` (exit 0, marker `RELEASE_READY_OK`)।
+
+**2026-11-29 recheck:** `GET /health` → `healthy:true`, `3.2.1`, `621` models, `9` agents; `api.js == dist/api.js` (`45582d63…`), Caddyfile byte-equal; PLAN snapshot ও model count সংশোধিত। Release gate-এর 45/0 ফল অপরিবর্তিত — model catalog বদলালেও code/manifest বদলায়নি।
 
 ### 18.1 Gate behavior
 
