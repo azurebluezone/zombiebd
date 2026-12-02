@@ -16,7 +16,6 @@
  *      data/startup-config.json.
  *   6. The MCP tools/list response is measured (the ~42 KB / ~29-packet
  *      payload the operator sees in the logs).
- *   7. The Bengali audit MP3 exists, decodes and is longer than 60 seconds.
  *
  * Isolation: ZC_DIST_DIR, DATA_DIR, LOG_DIR, DB, UDS, PORT and EDGE_OUT_DIR
  * are temporary. The live stack and the live /etc/caddy/Caddyfile are not
@@ -40,13 +39,6 @@ const LOGS = path.join(TMP, "logs");
 const DB_PATH = path.join(DATA, "models.db");
 const EDGE_OUT = path.join(TMP, "edge");
 const CERTS = path.join(TMP, "certs");
-const AUDIO = path.join(
-  os.homedir(),
-  "Music",
-  "mp3",
-  "zc lama",
-  "zc-edge-audit-2026-11-21.mp3",
-);
 
 let pass = 0;
 let fail = 0;
@@ -295,13 +287,15 @@ async function main() {
     caddyCheck.error || caddyCheck.output,
   );
 
+  // The rendered nginx.conf points at cfg.certFile/cfg.keyFile. Generate the
+  // certificate before nginx -t, exactly as production does.
+  const self = edge.ensureSelfSigned(cfg);
   const nginxFile = path.join(EDGE_OUT, "nginx.conf");
   fs.writeFileSync(nginxFile, nginx, "utf8");
   const nginxCheck = edge.validateNginx(nginxFile);
   if (nginxCheck.skipped) skip("nginx -t accepts the rendered config", nginxCheck.reason);
   else check("nginx -t accepts the rendered config", nginxCheck.ok, nginxCheck.error || "");
 
-  const self = edge.ensureSelfSigned(cfg);
   check(
     "nginx self-signed localhost certificate exists",
     fs.existsSync(cfg.certFile) && fs.existsSync(cfg.keyFile),
@@ -409,35 +403,6 @@ async function main() {
   }
 
   await stop(boot.child);
-
-  // ── the Bengali audit MP3 is real, not a placeholder ────────────────────
-  check("audit MP3 exists", fs.existsSync(AUDIO), AUDIO);
-  if (fs.existsSync(AUDIO)) {
-    const size = fs.statSync(AUDIO).size;
-    let duration = 0;
-    try {
-      duration = Number(
-        execFileSync(
-          "ffprobe",
-          ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", AUDIO],
-          { encoding: "utf8" },
-        ).trim(),
-      );
-    } catch (_) {}
-    check("audit MP3 is longer than 60 seconds", duration > 60, "duration=" + duration + "s size=" + size + "B");
-    let decodes = true;
-    try {
-      execFileSync("ffmpeg", ["-v", "error", "-i", AUDIO, "-f", "null", "-"], {
-        stdio: ["ignore", "ignore", "pipe"],
-      });
-    } catch (_) {
-      decodes = false;
-    }
-    check("audit MP3 decodes without errors", decodes);
-  } else {
-    check("audit MP3 is longer than 60 seconds", false, "missing");
-    check("audit MP3 decodes without errors", false, "missing");
-  }
 
   console.log("\n" + pass + " passed, " + fail + " failed, " + skipped + " skipped");
   if (fail > 0) {

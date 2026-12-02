@@ -178,6 +178,9 @@ const providerTransport = require("./provider/transport");
 const providerCapabilities = require("./provider/capabilities");
 const providerSecretStore = require("./lib/secret-store");
 const adminApi = require("./lib/admin-routes");
+const mcpServers = require("./lib/mcp-servers");
+const adminDbTools = require("./lib/admin-db-tools");
+const smartRoute = require("./lib/smart-route");
 const adminSession = require("./lib/admin-session");
 
 // The panel is an optional client. public/admin.html is served when present;
@@ -238,8 +241,21 @@ function adminApiContext() {
     normalizeProviderPriorities,
     get DISABLED_MODELS() { return DISABLED_MODELS; },
     get db() { return MODELS_DB; },
+    smartRoute,
+    clearAgentModelCache,
     refreshAgents,
     get agents() { return AGENTS; },
+    // Optional admin modules: MCP registry + database tools.
+    dataDir: RUNTIME_PATHS.dataDir,
+    dbPath: RUNTIME_PATHS.dbPath,
+    projectRoot: PROJECT_ROOT,
+    externalMcp,
+    externalMcpConfig: externalMcp.CONFIG_FILE,
+    remoteMcpList: listRemoteMcpServers,
+    addRemoteMcp: addRemoteMcpServer,
+    setRemoteMcpEnabled,
+    removeRemoteMcp: removeRemoteMcpServer,
+    syncRemoteMcp: syncAllRemoteMCPs,
   };
 }
 // Unified structured log (logs/zc.jsonl). Path resolves from THIS file's
@@ -296,7 +312,7 @@ const PERSONAS_FILE = path.resolve(
   process.env.PERSONAS_FILE || "./PERSONAS.md",
 );
 const SESSION_TTL_MS = parseInt(process.env.SESSION_TTL || "86400000", 10);
-const MAX_HISTORY = parseInt(process.env.MAX_HISTORY || DEFAULTS.MAX_HISTORY, 10); // reduced from 20→10: 50k+ token history overwhelms free tier models
+const MAX_HISTORY = parseInt(process.env.MAX_HISTORY || DEFAULTS.MAX_HISTORY, 10); // reduced from 20→10: 50k+ token history overwhelms small models
 const GIT_PERSONAS_URL = process.env.GIT_PERSONAS_URL || "";
 
 // ─── User-Agent Constant ────────────────────────────────────
@@ -789,6 +805,11 @@ function getModelName(m) {
 function getApiModelName(m) {
   return typeof m === "string" ? m : m.apiModel || m.name;
 }
+// "free" is a catalog naming convention, not a grant. A provider can list a
+// paid id whose name does not say free; do not advertise it as free.
+function isFreeCatalogEntry(name, apiModel, providerName) {
+  return /free/i.test([name, apiModel, providerName].filter(Boolean).join(" "));
+}
 
 // Resolve public model name to API provider model name (masking reverse)
 // providerId parameter added: searches within specific provider only.
@@ -891,6 +912,13 @@ function parseCustomModelsEnv(str) {
 // Haq Mawla normalizer converts all provider responses to OpenAI format.
 // competitionRouter: model -> provider -> API call -> normalize -> agent
 //
+// A placeholder value ("<YOUR_..._KEY>") is not a credential. Reject it for
+// every provider, not just one, so a copied .env cannot send "YOUR_KEY" upstream.
+function usableProviderKey(raw) {
+  const value = String(raw == null ? "" : raw).trim();
+  return /^(<.*>|\{\{.*\}\}|YOUR_|CHANGEME|xxx+)$/i.test(value) ? "" : value;
+}
+
 // NO HARDCODED MODELS — every provider loads its model list from env:
 //   OPENCODE_MODELS, GROQ_MODELS, GEMINI_MODELS, CUSTOM_PROVIDER_N_MODELS
 // Priorities also come from env: OPENCODE_PRIORITY, GROQ_PRIORITY, ...
@@ -900,41 +928,32 @@ const PROVIDER_CONFIG = {
     baseUrl: providerDefaults.resolveBaseUrl("opencode", process.env.OPENCODE_BASE, {
       env: process.env,
     }),
-    // A placeholder value ("<YOUR_..._KEY>") is not a credential. Treating it
-    // as one sent a literal placeholder upstream and produced confusing 401s
-    // instead of the provider simply being unavailable. An empty/placeholder
-    // key now disables this provider; every other provider keeps working.
-    key:
-      /^(<.*>|\{\{.*\}\}|YOUR_|CHANGEME|xxx+)$/i.test(
-        (process.env.OPENCODE_API_KEY || "").trim()
-      )
-        ? ""
-        : process.env.OPENCODE_API_KEY || "",
+    key: usableProviderKey(process.env.OPENCODE_API_KEY),
     priority: parseInt(process.env.OPENCODE_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: process.env.OPENCODE_TYPE || "openai",
     models: parseModelsEnv(process.env.OPENCODE_MODELS || ""),
   },
-  // ── Groq (Secondary Fallback) ────────────────────────────
-  // Acts as a pipeline provider — routes model names to their Groq equivalents.
-  // When OpenCode fails, Groq serves as fallback.
+  // ── Groq ─────────────────────────────────────────────────
+  // One provider among the others: whichever healthy provider advertises a
+  // requested model is eligible, in normal priority order.
   groq: {
     name: "Groq",
     baseUrl: providerDefaults.resolveBaseUrl("groq", process.env.GROQ_BASE, {
       env: process.env,
     }),
-    key: process.env.GROQ_API_KEY || "",
+    key: usableProviderKey(process.env.GROQ_API_KEY),
     priority: parseInt(process.env.GROQ_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: process.env.GROQ_TYPE || "openai",
     models: parseModelsEnv(process.env.GROQ_MODELS || ""),
   },
-  // ── Gemini (Tertiary) ──────────────────────────────────────
-  // Requires API key — OpenCode -> Groq -> Gemini fallback chain
+  // ── Gemini ────────────────────────────────────────────────
+  // One provider among the others; capability and health decide routing.
   gemini: {
     name: "Gemini",
     baseUrl: providerDefaults.resolveBaseUrl("gemini", process.env.GEMINI_BASE, {
       env: process.env,
     }),
-    key: process.env.GEMINI_API_KEY || "",
+    key: usableProviderKey(process.env.GEMINI_API_KEY),
     priority: parseInt(process.env.GEMINI_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: "gemini", // special: Gemini API (NOT OpenAI-compatible)
     models: parseModelsEnv(process.env.GEMINI_MODELS || ""),
@@ -942,28 +961,23 @@ const PROVIDER_CONFIG = {
   // ── Cloudflare — REMOVED as a provider (2026-10-11, user request).
   //    No CF_* env vars, no provider entry, no DB rows, no docs. The generic
   //    CUSTOM_PROVIDER_N_* env mechanism covers any future OpenAI-compatible GW.
-  // ── Ollama (Local + Cloud LLM) ─────────────────────────
-  // First-class provider (NOT a custom_N provider). Serves local models
-  // pulled via `ollama pull` AND cloud models (when the Ollama server's
-  // cloud remote is reachable: OLLAMA_REMOTES / OLLAMA_NO_CLOUD) — both
-  // surface through the same /v1/models endpoint, so dynamic discovery
-  // yields "cloud if API else local" behaviour automatically.
+  // ── Ollama ───────────────────────────────────────────────
+  // One provider with one wire dialect. Whether the configured base URL is
+  // a loopback server or a hosted endpoint changes nothing in routing; the
+  // same adapter, capability gate, and normalizer handle both.
   ollama: {
     name: "Ollama",
     baseUrl: providerDefaults.resolveBaseUrl("ollama", process.env.OLLAMA_BASE, {
       env: process.env,
       dialect: process.env.OLLAMA_DIALECT || "",
     }),
-    // Local Ollama uses OLLAMA_API_KEY only. The cloud credential belongs to
-    // the separate ollama_cloud provider; a fallback here silently sent the
-    // cloud key to a local server and made the two providers indistinguishable.
-    key: process.env.OLLAMA_API_KEY || "",
+    // Each provider has its own credential; no fallback key is shared.
+    key: usableProviderKey(process.env.OLLAMA_API_KEY),
     priority: parseInt(process.env.OLLAMA_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: process.env.OLLAMA_TYPE || "openai",
-    // adapterFor() matches the provider id before `type`, so OLLAMA_DIALECT
-    // selects the wire format. Set openai for /v1 endpoints; empty keeps the
-    // native /api/chat path.
-    dialect: process.env.OLLAMA_DIALECT || "",
+    // The dialect, not the provider id, selects the wire format. "ollama"
+    // means the native /api/chat path; "openai" means /v1/chat/completions.
+    dialect: process.env.OLLAMA_DIALECT || "ollama",
     // Provider calls can exceed the 60s transport default while still
     // producing a valid answer. Both deadlines come from one resolver.
     ...resolveProviderTimeouts("ollama", process.env),
@@ -974,20 +988,19 @@ const PROVIDER_CONFIG = {
     // gateway runs). This is a capability, not a "local" category.
     dynamicModels: true,
   },
-  // ── Ollama Cloud (first-class provider) ────────────────────
-  // Same native /api/chat dialect as local Ollama, but at ollama.com with a
-  // Bearer key. Kept separate so the key never leaks into the local path and
-  // so the model lists (local tags vs cloud catalog) stay independent.
+  // ── Ollama Hosted ─────────────────────────────────────────
+  // A second Ollama provider with its own credential and model list. It uses
+  // the same native dialect; nothing in routing treats it as a "cloud" type.
   ollama_cloud: {
-    name: "Ollama Cloud",
+    name: "Ollama Hosted",
     baseUrl: providerDefaults.resolveBaseUrl("ollama_cloud", process.env.OLLAMA_CLOUD_BASE, {
       env: process.env,
       dialect: process.env.OLLAMA_CLOUD_DIALECT || "",
     }),
-    key: process.env.OLLAMA_CLOUD_API_KEY || "",
+    key: usableProviderKey(process.env.OLLAMA_CLOUD_API_KEY),
     priority: parseInt(process.env.OLLAMA_CLOUD_PRIORITY || "999", 10),
     type: process.env.OLLAMA_CLOUD_TYPE || "openai",
-    dialect: process.env.OLLAMA_CLOUD_DIALECT || "",
+    dialect: process.env.OLLAMA_CLOUD_DIALECT || "ollama",
     // Same resolver as the local Ollama entry, with the cloud env prefix.
     ...resolveProviderTimeouts("ollama_cloud", process.env),
     models: parseCustomModelsEnv(process.env.OLLAMA_CLOUD_MODELS || ""),
@@ -1002,7 +1015,7 @@ const PROVIDER_CONFIG = {
     baseUrl: providerDefaults.resolveBaseUrl("bridge", process.env.BRIDGE_BASE, {
       env: process.env,
     }),
-    key: process.env.BRIDGE_API_KEY || "",
+    key: usableProviderKey(process.env.BRIDGE_API_KEY),
     priority: parseInt(process.env.BRIDGE_PRIORITY || "999", 10),
     type: "openai",
     models: parseCustomModelsEnv(process.env.BRIDGE_MODELS || ""),
@@ -1045,13 +1058,17 @@ console.log(
     _bridgeTimeout.streamTimeout,
 );
 
-// Explicit provider off switch (env). The entry stays in PROVIDER_CONFIG so
-// admin code that reads it never hits undefined; every resolve/sync/catalog
-// path checks `enabled === false` and skips it. OPENCODE_ENABLED=false keeps
-// the Zen free tier closed after its malformed-stream failures.
-if (String(process.env.OPENCODE_ENABLED || "").toLowerCase() === "false") {
-  PROVIDER_CONFIG.opencode.enabled = false;
-  PROVIDER_CONFIG.opencode.envDisabled = true;
+// One env off switch for every built-in provider. The entry stays in
+// PROVIDER_CONFIG so admin code never hits undefined; resolve/sync/catalog
+// paths check `enabled === false` and skip it. No provider has a private
+// switch, and a disabled provider cannot be reopened from the panel.
+for (const [providerId, provider] of Object.entries(PROVIDER_CONFIG)) {
+  const raw = process.env[providerId.toUpperCase() + "_ENABLED"];
+  if (raw == null) continue;
+  if (/^(false|0|off|no)$/i.test(String(raw).trim())) {
+    provider.enabled = false;
+    provider.envDisabled = true;
+  }
 }
 
 // ─── Dynamic Custom Provider Loader ─────────────────────────
@@ -1459,8 +1476,13 @@ function initModelsDb(attempt) {
 }
 
 // Upsert ALL PROVIDER_CONFIG models into the DB. Returns count.
-function syncModelsToDb() {
+function syncModelsToDb(options) {
   if (!MODELS_DB) return { ok: false, error: "sqlite unavailable" };
+  // Only providers whose live /models list was fetched in THIS pass may be
+  // written. options.only = those provider ids. Everything else keeps the
+  // rows SQLite already holds, so an unreachable or disabled provider can
+  // never seed phantom models from .env.
+  const only = Array.isArray(options && options.only) ? new Set(options.only) : null;
   const now = Date.now();
   try {
     const upsert = MODELS_DB.prepare(`
@@ -1474,9 +1496,15 @@ function syncModelsToDb() {
         updated_at = excluded.updated_at
     `);
     let count = 0;
+    const written = [];
     for (const [id, p] of Object.entries(PROVIDER_CONFIG)) {
+      if (only && !only.has(id)) continue;
       if (p.enabled === false) continue;
-      if (p.models.length === 0) continue;
+      if (p.models.length === 0) {
+        // Reachable provider with an empty live list: prune its rows below.
+        written.push(id);
+        continue;
+      }
       for (const m of p.models) {
         upsert.run(
           id,
@@ -1489,6 +1517,7 @@ function syncModelsToDb() {
         );
         count++;
       }
+      written.push(id);
     }
     // Provider registry mirror: every configured provider gets a row so a
     // restart, the admin panel or an offline audit sees the same registry the
@@ -1561,11 +1590,20 @@ function syncModelsToDb() {
     } catch (e) {
       log("WARN", "PROVIDER_DB_SYNC_FAIL", { error: e.message });
     }
-    // Remove stale rows (models no longer present after this sync)
-    // pinned=1 rows are remote-registry seeds — they survive across syncs
-    MODELS_DB.prepare("DELETE FROM models WHERE updated_at < ? AND COALESCE(pinned,0) = 0").run(now);
-    log("INFO", "MODELS_DB_SYNCED", { count, path: MODELS_DB_PATH });
-    return { ok: true, synced: count };
+    // Remove stale rows ONLY for the providers whose live list was just read.
+    // Their rows that were not upserted above are gone upstream, so they are
+    // deleted — that is the "if it is not there anymore, remove it" rule.
+    // Providers that failed to fetch never reach this list, so their stored
+    // rows survive a network error. pinned=1 rows are remote-registry seeds.
+    if (written.length) {
+      const placeholders = written.map(() => "?").join(",");
+      MODELS_DB.prepare(
+        "DELETE FROM models WHERE provider IN (" + placeholders + ") " +
+          "AND updated_at < ? AND COALESCE(pinned,0) = 0",
+      ).run(...written, now);
+    }
+    log("INFO", "MODELS_DB_SYNCED", { count, providers: written.length, path: MODELS_DB_PATH });
+    return { ok: true, synced: count, providers: written.length };
   } catch (e) {
     log("WARN", "MODELS_DB_SYNC_FAIL", { error: e.message });
     return { ok: false, error: e.message };
@@ -1640,7 +1678,14 @@ function syncEnvModelsToDb() {
   // falls back to env.
   loadProvidersFromDb();
   normalizeProviderPriorities("envSync");
-  const db = syncModelsToDb();
+  // Env vars configure connectors, they are not a model catalog. The models
+  // table is written only from a provider's live /models response, so this
+  // keeps the DB honest when a provider is offline or has no env at all.
+  const db = {
+    ok: false,
+    skipped: true,
+    reason: "env models are not stored; run a live sync",
+  };
   refreshFreeModels();
   log("INFO", "ENV_MODELS_SYNCED", {
     before,
@@ -1981,6 +2026,7 @@ function providerSummary(id, p) {
     lastSuccessAt: snap.lastSuccessAt,
     lastFailureAt: snap.lastFailureAt,
     source: p.source || "env",
+    builtin: Boolean(providerDefaults.BUILTINS[id]),
     hasKey: !!keyState.key,
     keySource: keyState.source,
     requiresKey: providerRequiresKey(p),
@@ -2332,7 +2378,9 @@ async function saveProviderFromAdmin(rawBody) {
 
   normalizeProviderPriorities("providerSave");
   persistProviderDisabled();
-  syncModelsToDb();
+  // The admin typed this provider's model list, so its rows are authoritative
+  // for this provider only; other providers' stored rows are untouched.
+  syncModelsToDb({ only: [id] });
   refreshFreeModels();
   log("INFO", "ADMIN_PROVIDER_SAVE", {
     id,
@@ -2422,7 +2470,7 @@ async function testProviderFromAdmin(rawBody) {
         error: e.message,
       });
     }
-    syncModelsToDb();
+    syncModelsToDb({ only: id ? [id] : [] });
     refreshFreeModels();
   }
   log("INFO", "ADMIN_PROVIDER_TEST", {
@@ -2465,6 +2513,7 @@ async function syncProvidersFromAdmin(rawBody) {
         .map(([id]) => id);
   const results = {};
   let changed = 0;
+  const written = [];
   for (const id of ids) {
     const p = PROVIDER_CONFIG[id];
     if (!p) {
@@ -2489,7 +2538,7 @@ async function syncProvidersFromAdmin(rawBody) {
     const envModels = Array.isArray(p.envModels) ? p.envModels : [];
     p.models = providerModels.reconcileModels(p.models, live, {
       envModels,
-      strict: false,
+      strict: p.custom === true,
     });
     const after = p.models.map((m) => getApiModelName(m));
     const added = after.filter((name) => !before.includes(name));
@@ -2499,12 +2548,16 @@ async function syncProvidersFromAdmin(rawBody) {
       "UPDATE providers SET models = ?, updated_at = ? WHERE id = ? AND source = 'db'",
     ).run(serializeModelList(p.models), now, id);
     // Drop stale mirror rows so the models table and the live list agree.
+    // The models table keys on `name` (which may be an alias), not api_model,
+    // so prune against the stored names — pruning by api name deleted every
+    // aliased row on each sync.
     try {
-      if (after.length) {
-        const placeholders = after.map(() => "?").join(",");
+      const keepNames = p.models.map((m) => getModelName(m)).filter(Boolean);
+      if (keepNames.length) {
+        const placeholders = keepNames.map(() => "?").join(",");
         MODELS_DB.prepare(
           "DELETE FROM models WHERE provider = ? AND name NOT IN (" + placeholders + ")",
-        ).run(id, ...after);
+        ).run(id, ...keepNames);
       } else {
         MODELS_DB.prepare("DELETE FROM models WHERE provider = ?").run(id);
       }
@@ -2515,6 +2568,7 @@ async function syncProvidersFromAdmin(rawBody) {
       });
     }
     changed += added.length + removed.length;
+    written.push(id);
     results[id] = {
       ok: true,
       fetched: live.length,
@@ -2523,7 +2577,7 @@ async function syncProvidersFromAdmin(rawBody) {
       total: p.models.length,
     };
   }
-  const db = syncModelsToDb();
+  const db = syncModelsToDb({ only: written });
   refreshFreeModels();
   log("INFO", "ADMIN_PROVIDER_SYNC", {
     providers: Object.keys(results).length,
@@ -2563,7 +2617,7 @@ function deleteProviderFromAdmin(rawId) {
       },
     };
   }
-  if (["opencode", "groq", "gemini", "ollama"].includes(id)) {
+  if (providerDefaults.BUILTINS[id]) {
     return {
       status: 400,
       payload: {
@@ -2624,14 +2678,10 @@ function fetchProviderModels(providerId, p) {
       return resolve({ ok: false, error: "no baseUrl" });
     }
 
-    // Native Ollama discovery lives at /api/tags, not /models. Delegate to
-    // the adapter so local and cloud use one official endpoint instead of a
-    // guessed OpenAI-shaped URL.
-    if (
-      !p.socketPath &&
-      (providerId === "ollama" || providerId === "ollama_cloud") &&
-      p.dialect !== "openai"
-    ) {
+    // Native Ollama discovery lives at /api/tags, not /models. The dialect
+    // decides this, not a provider id: any provider configured for the
+    // native dialect gets the official discovery endpoint.
+    if (!p.socketPath && String(p.dialect || "").toLowerCase() === "ollama") {
       return resolve(
         providerRegistry.listModels({
           id: providerId,
@@ -2764,6 +2814,9 @@ function fetchProviderModels(providerId, p) {
 // live API models are appended as plain names (name == apiModel).
 async function runNormalizerSync() {
   const results = {};
+  // Providers whose live /models answer was read in this pass. Only these may
+  // have rows written or pruned; an offline provider keeps its stored rows.
+  const liveIds = [];
   for (const [id, p] of Object.entries(PROVIDER_CONFIG)) {
     if (p.enabled === false) {
       results[id] = { ok: false, skipped: true, reason: "admin-disabled" };
@@ -2785,13 +2838,13 @@ async function runNormalizerSync() {
       continue;
     }
     const fetched = await fetchProviderModels(id, p);
-    const envModels = Array.isArray(p.envModels) ? p.envModels : [];
     if (fetched.ok && fetched.models.length === 0 && p.dynamicModels) {
       // A reachable dynamic server that reports no models (bridge with no
       // upstream) must not keep stale rows alive: the user asked for "if it
-      // is not there, it is not there", not a phantom model. An explicit env
-      // list is still a user promise and stays.
-      p.models = envModels.length ? envModels.slice() : [];
+      // is not there, it is not there", not a phantom model. Env lists are
+      // configuration only and never resurrect a model here.
+      p.models = [];
+      liveIds.push(id);
       results[id] = {
         ok: true,
         fetched: 0,
@@ -2802,27 +2855,31 @@ async function runNormalizerSync() {
       continue;
     }
     if (fetched.ok && fetched.models.length > 0) {
-      // Env-declared rows survive a partial live list. A custom provider's
-      // env list is strict; a built-in provider may append new live models.
+      // Existing names survive (display aliases are not replaced); new live
+      // models are appended; models the provider no longer reports are
+      // dropped from the in-memory list and pruned from the DB below.
       const before = new Set(p.models.map((m) => getModelName(m)));
       p.models = providerModels.reconcileModels(p.models, fetched.models, {
-        envModels,
+        envModels: p.envModels,
         strict: p.custom === true,
       });
+      const after = new Set(p.models.map((m) => getModelName(m)));
       const added = p.models.filter((m) => !before.has(getModelName(m))).length;
+      const removed = [...before].filter((name) => !after.has(name)).length;
+      liveIds.push(id);
       results[id] = {
         ok: true,
         fetched: fetched.models.length,
         added,
+        removed,
         total: p.models.length,
-        env_kept: envModels.length,
       };
     } else {
       results[id] = { ok: false, error: fetched.error || "no models" };
     }
   }
   normalizeProviderPriorities("normalizerSync");
-  const db = syncModelsToDb();
+  const db = syncModelsToDb({ only: liveIds });
   refreshFreeModels();
   return { results, db };
 }
@@ -2833,18 +2890,19 @@ async function runNormalizerSync() {
 // list follows reality without a restart and without API cost.
 async function refreshDynamicProviders() {
   let changed = false;
+  const written = [];
   for (const [id, p] of Object.entries(PROVIDER_CONFIG)) {
     if (!p.dynamicModels || p.enabled === false) continue;
     const fetched = await fetchProviderModels(id, p);
     if (!fetched.ok) continue;
     const live = fetched.models.filter(Boolean);
-    const envModels = Array.isArray(p.envModels) ? p.envModels : [];
-    // A dynamic server can return a partial list while it is still loading.
-    // Keep the env rows first and append only genuinely new live models.
-    const merged =
-      p.custom === true && envModels.length > 0
-        ? envModels.slice()
-        : providerModels.mergeDynamicModels(live, envModels);
+    // Live response is the catalog: existing display names survive, vanished
+    // non-env models are dropped, new ones are appended. Env rows are a user
+    // promise and stay first; a custom provider's env list is strict.
+    const merged = providerModels.reconcileModels(p.models, live, {
+      envModels: p.envModels,
+      strict: p.custom === true,
+    });
     const current = p.models.map((m) => getApiModelName(m));
     if (
       JSON.stringify(merged.map((m) => getApiModelName(m))) ===
@@ -2853,6 +2911,7 @@ async function refreshDynamicProviders() {
       continue;
     }
     p.models = merged;
+    written.push(id);
     changed = true;
     log("INFO", "DYNAMIC_MODELS_REFRESHED", {
       provider: id,
@@ -2861,7 +2920,7 @@ async function refreshDynamicProviders() {
     });
   }
   if (changed) {
-    syncModelsToDb();
+    syncModelsToDb({ only: written });
     refreshFreeModels();
   }
   return changed;
@@ -2886,6 +2945,10 @@ function refreshFreeModels() {
   FREE_MODELS = Object.values(PROVIDER_CONFIG)
     .filter((p) => p.enabled !== false && p.models.length > 0)
     .flatMap((p) => p.models.map(getModelName));
+  _agentModelCache.clear();
+}
+
+function clearAgentModelCache() {
   _agentModelCache.clear();
 }
 
@@ -2938,10 +3001,39 @@ function usableAgentModel(agent) {
   const configured = String(agent.model || "").trim();
   const key = agent.id + "|" + configured;
   if (_agentModelCache.has(key)) return _agentModelCache.get(key);
+  const candidates = liveModelCandidates();
+  // A Smart Route group is a real routing target even though it is not in the
+  // provider catalog. Keep the exact group the operator mapped, including
+  // non-default "auto:<id>" ids; otherwise every agent would silently fall
+  // back to the default group.
+  const configuredSmart =
+    configured &&
+    smartRoute.isSmartRouteModel(configured) &&
+    smartRoute.getGroup(MODELS_DB, configured);
+  if (configuredSmart) {
+    _agentModelCache.set(key, configured);
+    return configured;
+  }
+  // An agent model is a preference. When neither the configured model nor the
+  // AGENT_MODEL override is in the live catalog, the admin's default Smart
+  // Route group is the intended fallback: it fans out across the models the
+  // operator actually selected instead of an arbitrary first live model.
+  const configuredLive = configured && candidates.includes(configured);
+  const envLive =
+    process.env.AGENT_MODEL && candidates.includes(process.env.AGENT_MODEL);
+  if (!configuredLive && !envLive && smartRoute.hasDefault(MODELS_DB)) {
+    _agentModelCache.set(key, smartRoute.SMART_ROUTE_MODEL);
+    log("WARN", "AGENT_MODEL_AUTO_GROUP", {
+      agent: agent.id,
+      from: configured || "(none)",
+      to: smartRoute.SMART_ROUTE_MODEL,
+    });
+    return smartRoute.SMART_ROUTE_MODEL;
+  }
   const usable = chooseUsableModel(
     configured,
     process.env.AGENT_MODEL,
-    liveModelCandidates(),
+    candidates,
   );
   if (usable && usable !== configured) {
     log("WARN", "AGENT_MODEL_FALLBACK", {
@@ -2984,6 +3076,30 @@ function getAllModels() {
         });
       }
     }
+  }
+  // Smart Route groups are real selectable models, not a separate UI-only
+  // concept. The canonical id carries the group id; the default group also
+  // keeps the "auto" alias. Consumers that need the exact request id use
+  // modelId, while model stays the human-facing name.
+  try {
+    for (const entry of smartRoute.modelEntries(MODELS_DB)) {
+      list.push({
+        model: entry.id,
+        modelId: entry.canonical,
+        apiModel: entry.canonical,
+        provider: "smart-route",
+        providerName: "Smart Route",
+        providerType: "smart-route",
+        type: "chat",
+        enabled: entry.group.enabled,
+        virtual: true,
+        groupId: entry.group.id,
+        groupName: entry.group.name,
+        modelCount: entry.group.models.length,
+      });
+    }
+  } catch (_) {
+    /* no group table yet */
   }
   return list;
 }
@@ -3093,7 +3209,7 @@ function resolveProvider(model, exactOnly) {
   model = applyModelAlias(model); // public alias -> canonical id
 
   const allNames = new Map();
-  // Sort by priority (lower number = higher priority) so OpenCode (priority:1) wins over Groq (priority:2)
+  // Sort by priority (lower number = higher priority); no provider is special.
   const sortedProviders = Object.entries(PROVIDER_CONFIG).sort(
     ([, a], [, b]) => providerPriority(a) - providerPriority(b),
   );
@@ -3207,6 +3323,31 @@ function resolveAllProviders(model, options) {
 }
 
 // ─── Find next HEALTHY provider in priority order for fallback ─
+// ─── Smart Route attempts ─────────────────────────────────────
+// A group is an ordered list of provider/model selections. Each entry is
+// resolved against the live catalog, so a selection whose provider is
+// disabled, keyless or inside a failure cooldown is skipped instead of
+// producing a dead attempt. Order is click order, not priority order.
+function buildSmartRouteAttempts(group) {
+  const attempts = [];
+  if (!group || !Array.isArray(group.models)) return attempts;
+  for (const entry of group.models) {
+    const matches = resolveAllProviders(entry.model).filter(
+      (candidate) => candidate.providerId === entry.provider,
+    );
+    for (const candidate of matches) {
+      if (PROVIDER_CONFIG[candidate.providerId]?.enabled === false) continue;
+      if (!providerKeyState(candidate.providerId, candidate.config).ok) continue;
+      attempts.push({
+        model: entry.model,
+        candidate,
+        providerId: candidate.providerId,
+      });
+    }
+  }
+  return attempts;
+}
+
 // If current provider fails, try the next provider
 // Skips providers that are unhealthy (consecutive failures) or rate-limited
 function findNextProvider(model, currentProviderId) {
@@ -6067,17 +6208,7 @@ function initCache() {
 // PROVIDER_CONFIG uses { name: "model-pro", apiModel: "nemotron-3-ultra-free" }
 // name = zombie name (visible to agent), apiModel = original (used only for API calls)
 
-// Provider name masking — hides original provider name, shows "ZombieCoder"
-const PROVIDER_MASK_MAP = {
-  OpenCode: "ZombieCoder",
-  Groq: "ZombieCoder",
-  Gemini: "ZombieCoder",
-  "OpenCode (ZEN)": "ZombieCoder",
-  "CF_PROVIDER": "ZombieCoder",
-  "OLLAMA": "ZombieCoder",
-  CUSTOM: "ZombieCoder",
-  Unknown: "ZombieCoder",
-};
+// Provider names are masked uniformly; no vendor has its own label.
 // Model name masking — resolves zombie name from original model name
 function maskModelName(realModelName) {
   for (const p of Object.values(PROVIDER_CONFIG)) {
@@ -6165,6 +6296,69 @@ function callModelStream(
         errorCode: "no_model",
         model: "",
       });
+      return;
+    }
+    // ─── Smart Route fan-out ───────────────────────────────
+    // "auto" / "auto:<id>" is the same virtual model on the streaming path:
+    // walk the group in click order and stream from the first model/provider
+    // that answers. Once a chunk has reached the client the stream is
+    // committed, so a later failure is reported, never silently swapped.
+    if (!providerOverride && smartRoute.isSmartRouteModel(model)) {
+      const group = smartRoute.getGroup(MODELS_DB, model);
+      const attempts = buildSmartRouteAttempts(group);
+      if (!attempts.length) {
+        resolve({
+          success: false,
+          error:
+            `Smart Route "${model}" has no reachable model. ` +
+            `Select at least one enabled model with a valid provider key in Admin -> Routing.`,
+          errorCode: "smart_route_unavailable",
+          model,
+        });
+        return;
+      }
+      (async () => {
+        let last = null;
+        for (const attempt of attempts) {
+          let emitted = false;
+          const watch = onChunk
+            ? function (delta, chunk) {
+                emitted = true;
+                onChunk(delta, chunk);
+              }
+            : null;
+          const result = await callModelStream(
+            attempt.model,
+            messages,
+            temperature,
+            watch,
+            tools,
+            tool_choice,
+            _retryCount,
+            { providerId: attempt.providerId, config: attempt.candidate.config },
+          );
+          if (result && result.success) {
+            resolve(result);
+            return;
+          }
+          last = result;
+          log("WARN", "SMART_ROUTE_STREAM_FALLBACK", {
+            group: model,
+            from: attempt.providerId,
+            model: attempt.model,
+            error: (result && result.error) || "failed",
+          });
+          if (emitted) {
+            // Half a reply is already on the wire; another provider would
+            // splice a second answer into the same SSE stream.
+            resolve(result);
+            return;
+          }
+        }
+        resolve(
+          last || { success: false, error: "Smart Route stream failed", model },
+        );
+      })();
       return;
     }
     // ─── Competition Router ────────────────────────────────
@@ -6425,6 +6619,55 @@ function callModel(
       });
       return;
     }
+    // ─── Smart Route fan-out ───────────────────────────────
+    // "auto" / "auto:<id>" is a virtual model: try each selected model in
+    // click order until one answers. Each attempt is a normal provider call
+    // with an explicit override, so rate limits and cooldowns still apply.
+    if (!providerOverride && smartRoute.isSmartRouteModel(model)) {
+      const group = smartRoute.getGroup(MODELS_DB, model);
+      const attempts = buildSmartRouteAttempts(group);
+      if (!attempts.length) {
+        resolve({
+          success: false,
+          content: "",
+          error:
+            `Smart Route "${model}" has no reachable model. ` +
+            `Select at least one enabled model with a valid provider key in Admin -> Routing.`,
+          errorCode: "smart_route_unavailable",
+          model,
+        });
+        return;
+      }
+      (async () => {
+        let last = null;
+        for (const attempt of attempts) {
+          const result = await callModel(
+            attempt.model,
+            messages,
+            temperature,
+            tools,
+            tool_choice,
+            _retryCount,
+            { providerId: attempt.providerId, config: attempt.candidate.config },
+          );
+          if (result && result.success) {
+            resolve(result);
+            return;
+          }
+          last = result;
+          log("WARN", "SMART_ROUTE_FALLBACK", {
+            group: model,
+            from: attempt.providerId,
+            model: attempt.model,
+            error: (result && result.error) || "failed",
+          });
+        }
+        resolve(
+          last || { success: false, content: "", error: "Smart Route failed", model },
+        );
+      })();
+      return;
+    }
     // ─── Competition Router ────────────────────────────────
     // Use providerOverride if provided, otherwise resolve through competition router
     let providerId, config;
@@ -6436,6 +6679,28 @@ function callModel(
     } else {
       const resolved = resolveProvider(model);
       if (!resolved) {
+        // A configured model whose only providers are in a failure cooldown is
+        // not unknown. Report the real reason so a client retries instead of
+        // rewriting a valid agent mapping.
+        const downProviders = resolveAllProviders(model, {
+          includeUnhealthy: true,
+        });
+        if (downProviders.length) {
+          log("WARN", "CALL_MODEL_ALL_PROVIDERS_DOWN", {
+            model,
+            providers: downProviders.map((p) => p.providerId),
+          });
+          resolve({
+            success: false,
+            content: "",
+            error:
+              `All providers serving "${model}" are temporarily unavailable ` +
+              `(${downProviders.map((p) => p.providerId).join(", ")}). Retry after the cooldown.`,
+            errorCode: "providers_down",
+            model,
+          });
+          return;
+        }
         // No configured provider serves this model. Say so instead of
         // silently answering from an unrelated one.
         log("WARN", "CALL_MODEL_NO_PROVIDER", { model });
@@ -6674,8 +6939,19 @@ function callModel(
             retry: retry + 1,
             hadTools: true,
           });
+          // Stay on the same provider inside a Smart Route attempt: a retry
+          // that drops providerOverride would resolve the bare model again
+          // and could answer from a provider the group never selected.
           resolve(
-            callModel(model, messages, temperature, undefined, undefined, retry + 1),
+            callModel(
+              model,
+              messages,
+              temperature,
+              undefined,
+              undefined,
+              retry + 1,
+              providerOverride,
+            ),
           );
           return;
         }
@@ -6778,10 +7054,9 @@ async function callModelWithTools(
   const MAX_ROUNDS = 5;
   const budget = promptBudgetFor(model);
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    // Don't force tool_choice to "required" — OpenCode free models
-    // (nemotron-3-ultra-free, mimo-v2.5-free, big-pickle) return 400 error
-    // when tool_choice is "required". Let model decide ("auto" behavior).
-    // User can still explicitly pass tool_choice if needed.
+    // Do not synthesize tool_choice="required". Some OpenAI-compatible
+    // backends reject it; leave the choice to the caller and otherwise let the
+    // model decide ("auto"). This is wire behavior, not a provider identity.
     const tc = tool_choice || undefined;
     const fitted = fitPrompt({
       messages,
@@ -7141,7 +7416,13 @@ function finishProxyStream(res, opts) {
   }
   const calls = Array.isArray(o.calls) ? o.calls : [];
   const delta = calls.length && !o.callsStreamed ? { tool_calls: calls } : {};
-  res.write(chunk(delta, calls.length ? "tool_calls" : "stop"));
+  // Most adapters already forwarded the upstream terminal finish_reason
+  // through onChunk. Writing another one produces two terminal chunks; only
+  // synthesize a terminal chunk when the upstream did not provide one (or
+  // when calls arrived only in the final result and were never streamed).
+  if (!o.finished || (calls.length && !o.callsStreamed)) {
+    res.write(chunk(delta, calls.length ? "tool_calls" : "stop"));
+  }
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -9543,6 +9824,8 @@ function loadPersistedRemoteMcpServers() {
         name: String(s.name || "").trim() || deriveRemoteName(s.url),
         url: String(s.url).trim(),
         token: providerSecretStore.decryptSecret(s.token || ""),
+        transport: s.transport === "sse" ? "sse" : "http",
+        enabled: s.enabled !== false,
       }));
   } catch (e) {
     log("WARN", "REMOTE_MCP_CONFIG_LOAD_FAIL", { error: e.message });
@@ -9559,6 +9842,8 @@ function persistRemoteMcpServers() {
         name: s.name,
         url: s.url,
         token: providerSecretStore.encryptSecret(s.token || ""),
+        transport: s.transport === "sse" ? "sse" : "http",
+        enabled: s.enabled !== false,
       }));
     MODELS_DB.prepare(
       "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) " +
@@ -9567,6 +9852,126 @@ function persistRemoteMcpServers() {
   } catch (e) {
     log("WARN", "REMOTE_MCP_CONFIG_SAVE_FAIL", { error: e.message });
   }
+}
+
+// ─── MCP registry bridge (lib/mcp-servers.js) ────
+// Tokens never leave this process: the list reports only that one is stored.
+function listRemoteMcpServers() {
+  return Array.from(mcpRemoteClients.values())
+    .filter((s) => s && s.url)
+    .map((s) => ({
+      name: s.name,
+      url: s.url,
+      transport: s.transport === "sse" ? "sse" : "http",
+      enabled: s.enabled !== false,
+      status: s.status,
+      tools: (s.tools || []).length,
+      lastSeen: s.lastSync || null,
+      error: s.error || null,
+      token: s.token ? "stored" : "",
+      local: false,
+    }));
+}
+
+function removeRemoteMcpTools(name) {
+  const prefix = "remote__" + name + "__";
+  let removed = 0;
+  for (const key of Object.keys(MCP_TOOLS)) {
+    if (key.startsWith(prefix)) {
+      delete MCP_TOOLS[key];
+      removed++;
+    }
+  }
+  return removed;
+}
+
+async function addRemoteMcpServer(def) {
+  const url = String((def && def.url) || "").trim();
+  if (!/^https?:\/\//i.test(url)) {
+    return { ok: false, error: "URL must start with http:// or https://" };
+  }
+  const name =
+    String((def && def.name) || "").trim() || deriveRemoteName(url);
+  const entry = await discoverRemoteMCP({
+    url,
+    name,
+    token: (def && def.token) || "",
+    transport: def && def.transport === "sse" ? "sse" : "http",
+    enabled: true,
+  });
+  persistRemoteMcpServers();
+  mergeRemoteMcpTools();
+  return {
+    ok: entry.status === "connected",
+    name: entry.name,
+    url: entry.url,
+    transport: entry.transport || "http",
+    enabled: true,
+    status: entry.status,
+    tools: (entry.tools || []).length,
+    error: entry.error || null,
+    token: entry.token ? "stored" : "",
+  };
+}
+
+async function setRemoteMcpEnabled(name, enabled) {
+  const key = String(name || "").trim();
+  let entry = mcpRemoteClients.get(key);
+  if (!entry) {
+    const known = parseRemoteMcpServers().find((s) => s.name === key);
+    if (!known) return { ok: false, error: "Unknown MCP server: " + key };
+    entry = {
+      name: key,
+      url: known.url,
+      token: known.token || "",
+      transport: known.transport === "sse" ? "sse" : "http",
+      enabled: known.enabled !== false,
+      tools: [],
+      status: "disabled",
+      lastSync: 0,
+      error: "",
+    };
+    mcpRemoteClients.set(key, entry);
+  }
+  if (!enabled) {
+    entry.enabled = false;
+    entry.status = "disabled";
+    entry.error = "";
+    const removedTools = removeRemoteMcpTools(key);
+    persistRemoteMcpServers();
+    log("INFO", "ADMIN_MCP_DISABLE", { name: key, removedTools });
+    return { ok: true, name: key, enabled: false, removedTools };
+  }
+  entry.enabled = true;
+  const connected = await discoverRemoteMCP(entry);
+  persistRemoteMcpServers();
+  const merged = mergeRemoteMcpTools();
+  log("INFO", "ADMIN_MCP_ENABLE", {
+    name: key,
+    status: connected.status,
+    tools: (connected.tools || []).length,
+  });
+  return {
+    ok: connected.status === "connected",
+    name: key,
+    enabled: true,
+    status: connected.status,
+    tools: (connected.tools || []).length,
+    error: connected.error || null,
+    merged,
+  };
+}
+
+function removeRemoteMcpServer(name) {
+  const key = String(name || "").trim();
+  if (!mcpRemoteClients.has(key)) {
+    return { ok: false, error: "Unknown MCP server: " + key };
+  }
+  mcpRemoteClients.delete(key);
+  const removedTools = removeRemoteMcpTools(key);
+  persistRemoteMcpServers();
+  log("INFO", "ADMIN_MCP_REMOVE", { name: key, removedTools });
+  return { ok: true, name: key, removedTools };
 }
 
 function parseRemoteMcpServers() {
@@ -9669,6 +10074,8 @@ async function discoverRemoteMCP(server) {
     url,
     name: name || host,
     token: token || "",
+    transport: server.transport === "sse" ? "sse" : "http",
+    enabled: server.enabled !== false,
     tools: [],
     status: "connecting",
     lastSync: 0,
@@ -9676,6 +10083,14 @@ async function discoverRemoteMCP(server) {
     addedAt: Date.now(),
   };
   mcpRemoteClients.set(entry.name, entry);
+  // An admin-disabled server is registered but never dialled, and it must not
+  // look connected after a restart. Re-enabling calls this again with
+  // enabled:true.
+  if (entry.enabled === false) {
+    entry.status = "disabled";
+    entry.error = "";
+    return entry;
+  }
   try {
     const init = await mcpRemoteRequest(
       url,
@@ -11898,64 +12313,137 @@ function getRateLimitState(domain) {
       cooldownMs: parseInt(process.env.RATE_LIMIT_COOLDOWN || "120000", 10),
       originalMessage: null,
       domain: domain,
+      // One account can have several models with independent limits. A
+      // single {provider, model} slot let a later 429 overwrite an earlier
+      // one, so the next request retried models already known to be limited.
+      entries: new Map(),
     };
+  }
+  if (!(RATE_LIMIT_STATES[domain].entries instanceof Map)) {
+    RATE_LIMIT_STATES[domain].entries = new Map();
   }
   return RATE_LIMIT_STATES[domain];
 }
 
+function rateLimitKey(providerId, model) {
+  return String(providerId || "") + "\u0000" + String(model || "");
+}
+
+function pruneRateLimitState(state) {
+  const now = Date.now();
+  for (const [key, entry] of state.entries) {
+    if (now - entry.detectedAt > state.cooldownMs) state.entries.delete(key);
+  }
+  // Keep the legacy summary fields pointing at the newest live entry so
+  // /health and older callers keep a truthful single-line answer.
+  let latest = null;
+  for (const entry of state.entries.values()) {
+    if (!latest || entry.detectedAt >= latest.detectedAt) latest = entry;
+  }
+  state.limited = !!latest;
+  state.provider = latest ? latest.provider : null;
+  state.model = latest ? latest.model : null;
+  state.detectedAt = latest ? latest.detectedAt : null;
+  state.originalMessage = latest ? latest.message : null;
+}
+
 function isRateLimited(providerId, model, domain) {
   const state = getRateLimitState(domain || DETECTED_DOMAIN);
-  if (!state.limited) return false;
-  if (Date.now() - state.detectedAt > state.cooldownMs) {
-    state.limited = false;
-    state.provider = null;
-    state.model = null;
-    return false;
+  pruneRateLimitState(state);
+  if (!state.entries.size) return false;
+  if (!providerId) return true;
+  const provider = String(providerId);
+  // A 429 without a model name applies to the whole provider.
+  if (state.entries.has(rateLimitKey(provider, ""))) return true;
+  if (model) return state.entries.has(rateLimitKey(provider, model));
+  for (const entry of state.entries.values()) {
+    if (String(entry.provider) === provider) return true;
   }
-  if (providerId && state.provider !== providerId) return false;
-  if (model && state.model && state.model !== model) return false;
-  return true;
+  return false;
 }
 
 function setRateLimited(providerId, model, errorMessage, domain) {
-  const state = getRateLimitState(domain || DETECTED_DOMAIN);
-  state.limited = true;
-  state.provider = providerId;
-  state.model = model;
-  state.detectedAt = Date.now();
-  state.originalMessage = errorMessage;
+  const domainKey = domain || DETECTED_DOMAIN;
+  const state = getRateLimitState(domainKey);
+  pruneRateLimitState(state);
+  const entry = {
+    provider: providerId || "",
+    model: model || "",
+    detectedAt: Date.now(),
+    message: errorMessage || "",
+  };
+  state.entries.set(rateLimitKey(entry.provider, entry.model), entry);
+  pruneRateLimitState(state);
   log("WARN", "RATE_LIMIT_DETECTED", {
-    domain: domain || DETECTED_DOMAIN,
-    provider: providerId,
-    model: model,
+    domain: domainKey,
+    provider: entry.provider,
+    model: entry.model,
     cooldown: state.cooldownMs + "ms",
+    limitedModels: state.entries.size,
     error: errorMessage,
   });
 }
 
-function getRateLimitStatus(domain) {
+function getRateLimitStatus(domain, providerId, model) {
   const domainKey = domain || DETECTED_DOMAIN;
   const state = getRateLimitState(domainKey);
-  if (!state.limited) {
-    return { limited: false, domain: domainKey };
+  pruneRateLimitState(state);
+  let entry = null;
+  if (providerId) {
+    entry =
+      state.entries.get(rateLimitKey(providerId, model)) ||
+      state.entries.get(rateLimitKey(providerId, "")) ||
+      null;
+    if (!entry && !model) {
+      for (const item of state.entries.values()) {
+        if (String(item.provider) === String(providerId)) {
+          entry = item;
+          break;
+        }
+      }
+    }
   }
-  const elapsed = Date.now() - state.detectedAt;
+  if (!entry) {
+    for (const item of state.entries.values()) {
+      if (!entry || item.detectedAt >= entry.detectedAt) entry = item;
+    }
+  }
+  if (!entry) {
+    return {
+      limited: false,
+      domain: domainKey,
+      limitedModels: 0,
+      models: [],
+    };
+  }
+  const elapsed = Date.now() - entry.detectedAt;
   const remaining = Math.max(0, state.cooldownMs - elapsed);
+  const models = Array.from(state.entries.values())
+    .sort((a, b) => b.detectedAt - a.detectedAt)
+    .map((item) => ({
+      provider: item.provider,
+      model: item.model,
+      detectedAt: new Date(item.detectedAt).toISOString(),
+      remainingMs: Math.max(0, state.cooldownMs - (Date.now() - item.detectedAt)),
+      message: item.message,
+    }));
   return {
     limited: true,
     domain: domainKey,
     serverType: DOMAIN_CFG.type,
-    provider: state.provider,
-    model: state.model,
+    provider: entry.provider,
+    model: entry.model,
     remainingMs: remaining,
     remainingSec: Math.ceil(remaining / 1000),
-    detectedAt: new Date(state.detectedAt).toISOString(),
+    detectedAt: new Date(entry.detectedAt).toISOString(),
     maxRateLimit: DOMAIN_CFG.maxRateLimitPerServer,
+    limitedModels: models.length,
+    models,
     message:
       "[RateLimited] " +
       domainKey +
       " " +
-      (state.provider === "providerId" ? "providerId" : state.provider) +
+      (entry.provider || "provider") +
       " rate limit (HTTP 429). Retry in " +
       Math.ceil(remaining / 1000) +
       "s.",
@@ -13136,9 +13624,12 @@ const handleHttpRequest = async (req, res) => {
         return;
       }
       const state = getRateLimitState(requestDomain);
+      state.entries.clear();
       state.limited = false;
       state.provider = null;
       state.model = null;
+      state.detectedAt = null;
+      state.originalMessage = null;
       log("INFO", "RATE_LIMIT_RESET", { domain: requestDomain });
       jsonResponse(res, 200, {
         success: true,
@@ -13296,6 +13787,34 @@ const handleHttpRequest = async (req, res) => {
         ...udsModelFields(),
       });
 
+      // Smart Route virtual models. Every group owns the canonical id
+      // "auto:<id>"; the default group also answers on the stable "auto"
+      // alias. Both ids are advertised so clients and agent mapping can use
+      // the authentic group id instead of guessing the default.
+      try {
+        const virtualModels = [];
+        for (const entry of smartRoute.modelEntries(MODELS_DB)) {
+          const ids = entry.alias
+            ? [entry.alias, entry.canonical]
+            : [entry.canonical];
+          for (const id of ids) {
+            virtualModels.push({
+              id,
+              object: "model",
+              created: Math.floor((entry.group.updatedAt || Date.now()) / 1000),
+              owned_by: "smart-route",
+              ...udsModelFields(),
+            });
+          }
+        }
+        const known = new Set(agentModels.map((m) => m.id));
+        agentModels.unshift(
+          ...virtualModels.filter((m) => !known.has(m.id)),
+        );
+      } catch (_) {
+        /* no group table yet */
+      }
+
       log("INFO", "REQUEST", {
         method,
         url,
@@ -13389,7 +13908,7 @@ const handleHttpRequest = async (req, res) => {
             providerName: p.name,
             type: p.type,
             apiModel: "*",
-            free: true,
+            free: false,
             object: "model",
             created: Math.floor(Date.now() / 1000),
             owned_by: p.name,
@@ -13403,7 +13922,7 @@ const handleHttpRequest = async (req, res) => {
               providerName: p.name,
               type: p.type,
               apiModel: getApiModelName(m),
-              free: true,
+              free: isFreeCatalogEntry(getModelName(m), getApiModelName(m), p.name),
               object: "model",
               created: Math.floor(Date.now() / 1000),
               owned_by: p.name,
@@ -13566,6 +14085,19 @@ const handleHttpRequest = async (req, res) => {
     // admin credential and the panel-session cookie. lib/admin-routes.js
     // receives the same guard via ctx. No UI file is required to boot.
     if (await adminApi.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── Smart Route groups (auto model) ──────────────────────
+    // Routing policy, not panel UI: lib/smart-route.js owns the group table.
+    if (await smartRoute.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── MCP server registry (list / test / save / toggle) ────
+    // The protocol lives in lib/mcp-servers.js (MCP subsystem). This is only
+    // the route mount: same credential + panel-session guard, and it never
+    // touches the provider routing path.
+    if (await mcpServers.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── Admin database tools (view / export / import / backup) ──
+    if (await adminDbTools.handle(adminApiContext(), req, res, url, method)) return;
 
     // ─── GET /admin/zombie — optional admin page ──────────────
     // Served directly by this process: no Nginx hop, no upstream fetch. The
@@ -13880,18 +14412,30 @@ const handleHttpRequest = async (req, res) => {
           const envResult = syncEnvModelsToDb();
           const syncResult = await runNormalizerSync();
           normalizeProviderPriorities("adminFullSync");
-          const db = syncModelsToDb();
           refreshFreeModels();
+          const entries = Object.entries(syncResult.results || {});
+          const failed = entries
+            .filter(([, r]) => !r.ok && !r.skipped)
+            .map(([id]) => id);
+          const fetchedOk = entries.filter(([, r]) => r.ok).length;
+          // A sync where every reachable provider failed, or one of them did,
+          // is not a success. Skipped providers (disabled/no key) are not
+          // failures. The UI shows a red toast for this, never "Sync done".
+          const success = failed.length === 0 && fetchedOk > 0;
           log("INFO", "NORMALIZE_FULL_SYNC", {
-            providers: Object.keys(syncResult.results).length,
+            providers: entries.length,
+            fetched: fetchedOk,
+            failed,
+            success,
           });
           jsonResponse(res, 200, {
-            success: true,
+            success,
             mode: "full",
             normalizer: "Haq Mawla Universal Response Normalizer",
+            failed,
             env: envResult.db,
             results: syncResult.results,
-            db,
+            db: syncResult.db,
             providers: Object.entries(PROVIDER_CONFIG)
               .sort(
                 ([, a], [, b]) =>
@@ -15148,13 +15692,31 @@ const handleHttpRequest = async (req, res) => {
       const isAgent =
         hasAgentPrefix || AGENTS.some((a) => a.id === requestedAgentId);
       if (!isAgent) {
+        // Smart Route: "auto" / "auto:<id>" is a virtual model served by the
+        // admin's ordered group. An empty group is a configuration error, not
+        // an unknown model.
+        const smartGroup = smartRoute.isSmartRouteModel(model)
+          ? smartRoute.getGroup(MODELS_DB, model)
+          : null;
+        if (smartRoute.isSmartRouteModel(model) && (!smartGroup || !smartGroup.models.length)) {
+          jsonResponse(res, 404, {
+            error: {
+              message:
+                `Smart Route "${model}" has no models selected. ` +
+                `Open Admin -> Routing and add at least one model to the group.`,
+              type: "invalid_request_error",
+              code: "smart_route_empty",
+            },
+          });
+          return;
+        }
         // Only providers that actually advertise THIS model may serve it.
         // A different model from the same provider is never a fallback.
-        let orderedProviders = resolveAllProviders(model);
+        let orderedProviders = smartGroup ? [] : resolveAllProviders(model);
         // Optional pin: honor exactly one provider, with no fallback. A pin is
         // an explicit operator/debug choice, so a failure must surface as that
         // provider's error instead of another provider's answer.
-        if (pinnedProvider) {
+        if (pinnedProvider && !smartGroup) {
           const pinnedConfig = PROVIDER_CONFIG[pinnedProvider];
           if (!pinnedConfig) {
             jsonResponse(res, 400, {
@@ -15200,7 +15762,7 @@ const handleHttpRequest = async (req, res) => {
           (candidate) =>
             providerKeyState(candidate.providerId, candidate.config).ok,
         );
-        if (orderedProviders.length && !keyedProviders.length) {
+        if (!smartGroup && orderedProviders.length && !keyedProviders.length) {
           const blocked = orderedProviders[0];
           log("WARN", "PROXY_PROVIDER_KEY_MISSING", {
             model,
@@ -15217,7 +15779,7 @@ const handleHttpRequest = async (req, res) => {
           });
           return;
         }
-        if (!orderedProviders.length) {
+        if (!smartGroup && !orderedProviders.length) {
           // A model that exists but whose only providers are inside a failure
           // cooldown is NOT an unknown model. Say "temporarily unavailable"
           // so a client retries later instead of rewriting its config.
@@ -15259,10 +15821,16 @@ const handleHttpRequest = async (req, res) => {
           return;
         }
 
+        // One ordered attempt list: the group selections for a Smart Route
+        // model, otherwise every provider that advertises the requested model.
+        const smartAttempts = smartGroup ? buildSmartRouteAttempts(smartGroup) : [];
         log("INFO", "PROXY_ROUTE", {
           model,
-          primaryProvider: orderedProviders[0]?.providerId,
-          fallbackCount: orderedProviders.length - 1,
+          primaryProvider: smartGroup
+            ? (smartAttempts[0] || {}).providerId
+            : orderedProviders[0]?.providerId,
+          fallbackCount: (smartGroup ? smartAttempts.length : orderedProviders.length) - 1,
+          smartRoute: smartGroup ? smartGroup.id : null,
           pinnedProvider: pinnedProvider || null,
           stream,
           messages: messages.length,
@@ -15280,6 +15848,7 @@ const handleHttpRequest = async (req, res) => {
         let sseId = null;
         let sseCreated = null;
         let sseToolCalls = false;
+        let sseFinished = false;
         let activeProviderId = null;
         const onProxyChunk = stream
           ? (delta, chunk) => {
@@ -15315,6 +15884,7 @@ const handleHttpRequest = async (req, res) => {
             }
             const upstream = chunk && chunk.choices && chunk.choices[0];
             const finish = upstream ? upstream.finish_reason : null;
+            if (finish) sseFinished = true;
             res.write(
               "data: " +
               JSON.stringify({
@@ -15329,14 +15899,59 @@ const handleHttpRequest = async (req, res) => {
           }
           : null;
 
-        // Provider fallback keeps the requested model. Trying another model
-        // from the same provider used to answer a request with a completely
-        // different model and provider; that path is removed.
-        for (const candidate of keyedProviders) {
-          log("INFO", "PROXY_TRY", { model, provider: candidate.providerId });
+        // Provider fallback keeps the requested model. A Smart Route attempt
+        // list carries a different model per entry, so one group can switch
+        // both model and provider on a rate limit or upstream failure.
+        const attempts = smartGroup
+          ? smartAttempts
+          : keyedProviders.map((candidate) => ({
+              model,
+              candidate,
+              providerId: candidate.providerId,
+            }));
+        if (!attempts.length) {
+          const allLimited =
+            smartGroup &&
+            smartGroup.models.length > 0 &&
+            smartGroup.models.every((entry) =>
+              isRateLimited(entry.provider, entry.model),
+            );
+          if (allLimited) {
+            // A known 429 is an honest upstream rate limit, not an unknown
+            // model or a broken configuration. Keep the OpenAI error shape
+            // and refuse to hammer the same limited models again.
+            jsonResponse(res, 502, {
+              error: {
+                message: getRateLimitStatus(DETECTED_DOMAIN).message,
+                model,
+                tried_providers: [],
+                code: "rate_limited",
+              },
+            });
+            return;
+          }
+          jsonResponse(res, 503, {
+            error: {
+              message:
+                `Smart Route "${model}" has no reachable model right now. ` +
+                `Every selected provider is disabled, keyless or cooling down.`,
+              type: "server_error",
+              code: "smart_route_unavailable",
+            },
+          });
+          return;
+        }
+        for (const attempt of attempts) {
+          const candidate = attempt.candidate;
+          const attemptModel = attempt.model;
+          log("INFO", "PROXY_TRY", {
+            model: attemptModel,
+            provider: candidate.providerId,
+            via: smartGroup ? model : undefined,
+          });
           activeProviderId = candidate.providerId;
           proxyResult = await proxyChatCompletion(
-            model,
+            attemptModel,
             messages,
             stream,
             temperature,
@@ -15347,16 +15962,17 @@ const handleHttpRequest = async (req, res) => {
           );
           if (proxyResult.success) {
             usedProvider = candidate.providerId;
-            usedModel = model;
+            usedModel = attemptModel;
             break;
           }
           lastError = proxyResult.error;
           log("WARN", "PROXY_FAIL", {
-            model,
+            model: attemptModel,
             provider: candidate.providerId,
+            via: smartGroup ? model : undefined,
             error: lastError,
           });
-          if (stream) break;
+          if (stream && (sseStarted || !smartGroup)) break;
         }
 
         if (!proxyResult || !proxyResult.success) {
@@ -15371,7 +15987,7 @@ const handleHttpRequest = async (req, res) => {
             error: {
               message: failure,
               model,
-              tried_providers: orderedProviders.map((p) => p.providerId),
+              tried_providers: attempts.map((a) => a.providerId),
             },
           });
           // telemetry: proxy total failure (which provider died trying)
@@ -15432,6 +16048,7 @@ const handleHttpRequest = async (req, res) => {
             origin: req.headers.origin,
             calls: proxyResult && proxyResult.tool_calls,
             callsStreamed: sseToolCalls,
+            finished: sseFinished,
           });
           return;
         }
@@ -16602,19 +17219,11 @@ const handleHttpRequest = async (req, res) => {
       const domains = Object.keys(RATE_LIMIT_STATES);
       const rateLimitStatus = {};
       for (const domain of domains) {
-        const state = RATE_LIMIT_STATES[domain];
-        rateLimitStatus[domain] = {
-          limited: state.limited,
-          provider: state.provider,
-          model: state.model,
-          detectedAt: state.detectedAt
-            ? new Date(state.detectedAt).toISOString()
-            : null,
-          cooldownMs: state.cooldownMs,
-          remainingMs: state.limited
-            ? Math.max(0, state.cooldownMs - (Date.now() - state.detectedAt))
-            : 0,
-        };
+        const state = getRateLimitState(domain);
+        rateLimitStatus[domain] = Object.assign(
+          getRateLimitStatus(domain),
+          { cooldownMs: state.cooldownMs },
+        );
       }
       jsonResponse(res, 200, {
         limits: rateLimitStatus,

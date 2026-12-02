@@ -20,8 +20,7 @@
  *   6. MCP initialize over the same trusted edge returns a session id and a
  *      JSON-RPC result; notifications/initialized and tools/list work with it.
  *
- * The 5011 endpoint is probed only to document the VS Code client failure; it
- * never decides this gate (the main port is the Caddy edge).
+ * The retired 5011 endpoint is not probed; the Caddy edge is the only edge.
  */
 
 const fs = require("fs");
@@ -211,7 +210,9 @@ async function main() {
   }
 
   // 5. Live tool call. Forced function choice, then validate the wire shape.
-  const toolModels = ["openai/gpt-oss-20b", "hy4-flash:free", "Qwen/Qwen3.8-Flash"];
+  // Route through the public virtual model rather than pinning a provider's
+  // historical model id. The group and its fallback are live data.
+  const toolModels = ["auto:2", "auto"];
   let toolProven = false;
   for (const model of toolModels) {
     try {
@@ -312,19 +313,6 @@ async function main() {
     } catch (e) {
       fail("mcp-tools", e.code || e.message);
     }
-  }
-
-  // 7. VS Code root-cause evidence: the 5011 self-signed endpoint must not be
-  // trusted by the system CA bundle. This is informational, not a gate.
-  try {
-    const r = await request("POST", "https://127.0.0.1:5011/mcp", {
-      headers: mcpHeaders,
-      body: { jsonrpc: "2.0", id: 9, method: "initialize", params: {} },
-      timeout: 5000,
-    });
-    info("vscode-5011", "TLS verified (HTTP " + r.status + ") — endpoint is trusted");
-  } catch (e) {
-    info("vscode-5011", "TLS rejected: " + (e.code || e.message) + " — use https://localhost/mcp");
   }
 
   if (failures.length) {

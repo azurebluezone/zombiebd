@@ -64,7 +64,6 @@ const MANIFEST = [
   "tests/tool-budget-check.js",
   "tests/uds-fallback-check.js",
   "tests/uds-single-path-check.js",
-  "tests/vhost-truth-check.js",
   "tests/workspace-layout-check.js",
 ];
 

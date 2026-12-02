@@ -240,17 +240,57 @@ function renderNginxToolSites(cfg) {
   return blocks.length ? "\n" + blocks.join("\n\n") + "\n" : "";
 }
 
+function isLoopbackHost(host) {
+  const value = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return value === "localhost" || value === "127.0.0.1" || value === "::1";
+}
+
+function renderCaddyLocalSite(cfg) {
+  // When MAIN_HOST is itself loopback, the main site already owns that
+  // address. Rendering a second `https://localhost` block would make Caddy
+  // reject the whole file as a duplicate site.
+  if (isLoopbackHost(cfg.mainHost)) return "";
+  const lines = [
+    "",
+    "# Loopback TLS edge. Local OpenAI-compatible clients (and the live gate) need",
+    "# the same verified TLS path as the public host, not a separate insecure or",
+    "# local-only branch. Admin stays blocked here exactly as on the main site.",
+    "https://localhost {",
+    "\ttls internal",
+    "\troute {",
+    "\t\t@admin path /admin* /api/admin*",
+    "\t\trespond @admin 404",
+    "\t\treverse_proxy 127.0.0.1:" + cfg.apiPort + " {",
+    "\t\t\theader_up Host {host}",
+    "\t\t\theader_up X-Real-IP {remote_host}",
+    "\t\t\tflush_interval -1",
+    "\t\t}",
+    "\t}",
+    "}",
+    "",
+  ];
+  return lines.join("\n");
+}
+
 function renderCaddy(cfg) {
   const template = readTemplate(CADDY_TEMPLATE);
   const acmeGlobal =
     cfg.tlsMode === "acme" && cfg.acmeEmail ? "\temail " + cfg.acmeEmail : "";
+  // With `tls internal` there is no ACME HTTP-01 challenge to answer, so the
+  // redirect server is optional. Disabling it keeps Caddy off :80, where a
+  // distro nginx default site often already listens; the public HTTP path is
+  // handled by the tunnel/edge, while this Caddy owns only :443.
+  const autoHttps =
+    cfg.tlsMode === "internal" ? "\tauto_https disable_redirects" : "";
   return fill(template, {
     HTTP_PORT: cfg.httpPort,
     HTTPS_PORT: cfg.httpsPort,
     MAIN_HOST: cfg.mainHost,
     API_PORT: cfg.apiPort,
     TLS_DIRECTIVE: caddyTlsLine(cfg),
+    AUTO_HTTPS: autoHttps,
     ACME_GLOBAL: acmeGlobal,
+    LOCAL_SITE: renderCaddyLocalSite(cfg),
     TOOL_SITES: renderCaddyToolSites(cfg),
   });
 }
@@ -345,9 +385,14 @@ function validateNginx(file) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zc-nginx-"));
   const full = path.join(dir, "nginx.conf");
   try {
+    // -t still opens the pid file. Point it inside the temporary prefix so a
+    // non-root validation does not try to write /run/nginx.pid.
     fs.writeFileSync(
       full,
-      "events {}\nhttp {\n" + fs.readFileSync(file, "utf8") + "\n}\n",
+      "pid " + path.join(dir, "nginx.pid") + ";\n" +
+        "error_log " + path.join(dir, "error.log") + ";\n" +
+        "events {}\nhttp {\naccess_log off;\n" +
+        fs.readFileSync(file, "utf8") + "\n}\n",
       "utf8",
     );
     execFileSync("nginx", ["-t", "-c", full, "-p", dir], {

@@ -9,6 +9,67 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Mission Barisal v3 — Admin Panel</title>
+  <!-- CDN layer: DataTables (tables), Bootstrap Icons (icons), SweetAlert2
+       (success/failure alerts), Chart.js (charts). Every table keeps a
+       no-CDN fallback: if a CDN fails to load, plain tables still render. -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/datatables.net-dt@1.13.8/css/dataTables.dataTables.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/datatables.net-responsive-dt@2.5.0/css/responsive.dataTables.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/datatables.net@1.13.8/js/dataTables.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/datatables.net-responsive@2.5.0/js/dataTables.responsive.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11.10.5/dist/sweetalert2.all.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    /* DataTables dark theme alignment + icon/alerts layer */
+    .dt-container { color: var(--text); font-size: 12px; }
+    .dt-container .dt-length, .dt-container .dt-info, .dt-container .dt-search { color: var(--text2); font-size: 11px; }
+    .dt-container .dt-search input, .dt-container .dt-length select {
+      background: var(--bg3); color: var(--text); border: 1px solid var(--border);
+      padding: 4px 8px; font-size: 12px; margin-left: 6px;
+    }
+    .dt-container .dt-paging .dt-paging-button {
+      background: var(--bg3) !important; color: var(--text2) !important;
+      border: 1px solid var(--border) !important; margin: 0 2px;
+    }
+    .dt-container .dt-paging .dt-paging-button.current {
+      background: var(--blue) !important; color: #06121f !important; border-color: var(--blue) !important;
+    }
+    .dt-container .dt-paging .dt-paging-button:hover { color: var(--text) !important; }
+    table.dataTable tbody td { border-bottom: 1px solid rgba(125,157,199,.12); }
+    table.dataTable thead th { border-bottom: 1px solid rgba(125,157,199,.2); }
+    table.dataTable.dtr-inline.collapsed > tbody > tr > td.dtr-control:before {
+      background-color: var(--blue); color: #06121f; box-shadow: none;
+    }
+    .cd-table-wrap { width: 100%; overflow-x: auto; }
+    .mcp-toggle, .db-btn, .icon-btn {
+      background: var(--bg3); color: var(--text); border: 1px solid var(--border);
+      padding: 4px 9px; font-size: 11px; cursor: pointer; border-radius: 0;
+    }
+    .mcp-toggle:hover, .db-btn:hover, .icon-btn:hover { border-color: var(--blue); color: var(--blue); }
+    .mcp-toggle.on { border-color: var(--green); color: var(--green); }
+    .mcp-toggle.off { border-color: var(--red); color: var(--red); }
+    .modal-overlay {
+      position: fixed; inset: 0; z-index: 500; display: flex; align-items: center;
+      justify-content: center; padding: 16px; background: rgba(3,8,16,.72);
+    }
+    .modal-box {
+      width: min(560px, 96vw); max-height: 90vh; overflow: auto; background: var(--bg2);
+      border: 1px solid var(--border); padding: 18px; border-radius: 8px;
+    }
+    .modal-box h3 { font-size: 14px; margin-bottom: 12px; }
+    .modal-box label { display: block; font-size: 11px; color: var(--text2); margin: 10px 0 4px; }
+    .modal-box input, .modal-box select, .modal-box textarea {
+      width: 100%; padding: 7px 9px; font-size: 12px;
+    }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; }
+    .metric-good { color: var(--green); } .metric-bad { color: var(--red); }
+    .metric-warn { color: var(--orange); }
+    @media (max-width: 768px) {
+      table.dataTable { min-width: 0; }
+      .dt-container .dt-search, .dt-container .dt-length { float: none; text-align: left; margin-bottom: 6px; }
+    }
+  </style>
   <style>
     /* ══════════════════════════════════════════
        GLOBAL
@@ -176,7 +237,55 @@
       padding: 12px 16px; border-bottom: 1px solid var(--border);
     }
     .card-header h3 { font-size: 13px; font-weight: 600; }
+    /* zc:header-controls — every header control shares one height, and the
+       row wraps instead of colliding on narrow screens. */
+    .card-header { flex-wrap: wrap; row-gap: 8px; }
+    .card-header > div { align-items: center; justify-content: flex-end; }
+    .card-header input, .card-header select {
+      height: 34px !important; min-height: 34px; padding: 0 10px !important;
+      box-sizing: border-box; font-size: 12px;
+    }
+    .card-header .refresh-btn, .card-header .db-btn {
+      height: 34px; min-height: 34px; padding: 0 12px;
+      display: inline-flex; align-items: center; justify-content: center;
+      gap: 6px; line-height: 1;
+    }
+    @media (max-width: 720px) {
+      .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+      .card-header { align-items: stretch; }
+      .card-header > div { width: 100%; justify-content: flex-start; }
+      .card-header input, .card-header select { flex: 1 1 140px; max-width: none !important; }
+      .card-header .refresh-btn, .card-header .db-btn { flex: 1 1 auto; }
+    }
     .card-body { padding: 16px; }
+
+    /* zc:row controls — colour carries state, words do not */
+    .model-switch { position: relative; display: inline-flex; width: 34px; height: 18px; flex: 0 0 auto; }
+    .model-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+    .model-switch span {
+      position: absolute; inset: 0; border-radius: 999px; background: var(--red);
+      transition: background .15s; cursor: pointer;
+    }
+    .model-switch span::after {
+      content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+      border-radius: 50%; background: #fff; transition: transform .15s;
+    }
+    .model-switch input:checked + span { background: var(--green); }
+    .model-switch input:checked + span::after { transform: translateX(16px); }
+    .model-switch input:disabled + span { opacity: .45; cursor: not-allowed; }
+    .model-switch input:focus-visible + span { outline: 2px solid var(--blue); outline-offset: 2px; }
+    .status-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--text2); }
+    .status-dot.on { background: var(--green); box-shadow: 0 0 6px rgba(35,197,94,.5); }
+    .status-dot.fail { background: var(--red); box-shadow: 0 0 6px rgba(255,77,77,.5); }
+    .status-dot.off { background: var(--orange); }
+    .icon-btn {
+      background: transparent; border: 1px solid transparent; color: var(--text2);
+      padding: 2px 4px; border-radius: 4px; cursor: pointer; line-height: 1;
+    }
+    .icon-btn:hover { color: var(--blue); border-color: var(--border); background: var(--bg3); }
+    .model-api { font-size: 10px; color: var(--text2); font-family: monospace; }
+    .model-meta { font-size: 10px; color: var(--text2); margin-left: 4px; }
+    tr.row-off td { opacity: .55; }
 
     /* ══════════════════════════════════════════
        TABLES
@@ -870,6 +979,13 @@
         transition-duration: .01ms !important;
       }
     }
+    .routing-selection { display:flex; flex-wrap:wrap; gap:6px; }
+    /* Selected models are the group; blue marks them as chosen. */
+    .routing-chip { display:inline-flex; align-items:center; gap:6px; background:var(--blue); color:#06121f; border:1px solid var(--blue); padding:4px 8px; font-size:12px; font-weight:600; }
+    .routing-chip small { color:#06121f; opacity:.75; }
+    .routing-chip .icon-btn { padding:0 3px; color:#06121f; border-color:transparent; }
+    .routing-chip .icon-btn:hover { color:#fff; border-color:#06121f; }
+    .routing-row-selected { background:rgba(88,166,255,.14) !important; }
 
   </style>
 </head>
@@ -895,6 +1011,9 @@
       <div class="nav-item" data-page="models" onclick="switchPage('models')">
         Models <span class="badge" id="modelBadge">—</span>
       </div>
+      <div class="nav-item" data-page="routing" onclick="switchPage('routing')">
+        Routing
+      </div>
       <div class="nav-item" data-page="sessions" onclick="switchPage('sessions')">
         Sessions <span class="badge" id="sessionBadge">0</span>
       </div>
@@ -910,8 +1029,14 @@
       <div class="nav-item" data-page="usage" onclick="switchPage('usage')">
         Usage Stats
       </div>
+      <div class="nav-item" data-page="metrics" onclick="switchPage('metrics')">
+        <i class="bi bi-graph-up-arrow"></i> Metrics
+      </div>
       <div class="nav-item" data-page="mcp" onclick="switchPage('mcp')">
         MCP & Tools
+      </div>
+      <div class="nav-item" data-page="database" onclick="switchPage('database')">
+        <i class="bi bi-database"></i> Database
       </div>
       <div class="nav-item" data-page="transport" onclick="switchPage('transport')">
         Transport
@@ -944,7 +1069,7 @@
           <span class="admin-auth-status" id="adminAuthStatus">Not verified</span>
         </div>
         <input type="date" id="dateFilter" onchange="applyDateFilter()">
-        <button class="refresh-btn" id="refreshBtn" onclick="refreshCurrentPage()">⟳ Refresh</button>
+        <button class="refresh-btn" id="refreshBtn" onclick="refreshCurrentPage()"><i class="bi bi-arrow-repeat"></i> Refresh</button>
       </div>
     </header>
 
@@ -1049,7 +1174,7 @@
             <h3>All Agents — Database Management</h3>
             <div style="display:flex;gap:6px">
               <input type="text" id="mgrSearch" placeholder="Search agents..." style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 10px;border-radius: 0px;font-size:12px;width:180px" oninput="filterManagerAgents()">
-              <button class="refresh-btn" onclick="loadAgentManager()">⟳ Refresh</button>
+              <button class="refresh-btn" onclick="loadAgentManager()"><i class="bi bi-arrow-repeat"></i> Refresh</button>
             </div>
           </div>
           <div class="card-body">
@@ -1073,11 +1198,63 @@
               <select id="modelProviderFilter" onchange="filterModels()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius: 0px;font-size:12px;flex:0 0 auto">
                 <option value="">All Providers</option>
               </select>
-              <button class="refresh-btn" id="modelSyncBtn" onclick="syncAllModels()" style="white-space:nowrap;flex:0 0 auto">⟳ Sync</button>
+              <button class="refresh-btn" id="modelSyncBtn" onclick="syncAllModels()" style="white-space:nowrap;flex:0 0 auto"><i class="bi bi-arrow-repeat"></i> Sync</button>
             </div>
           </div>
-          <div class="card-body" style="overflow-x:auto">
-            <table><thead><tr><th>#</th><th>Model ID</th><th>Provider</th><th>API Model</th><th>Type</th><th>Status</th></tr></thead><tbody id="modelTable"><tr><td colspan="6"><div class="loading">Loading models...</div></td></tr></tbody></table>
+          <div class="card-body cd-table-wrap">
+            <table id="modelGrid" class="display responsive" style="width:100%"><thead><tr><th>#</th><th>Model</th><th>Provider</th><th>Type</th><th>Calls</th><th>Status</th></tr></thead><tbody id="modelTable"><tr><td colspan="6"><div class="loading">Loading models...</div></td></tr></tbody></table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ═══ PAGE: ROUTING ═══ -->
+      <div class="page" id="page-routing">
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-header">
+            <h3>Auto Model Group</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:flex-end">
+              <input type="text" id="routingGroupName" placeholder="Group name" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 10px;border-radius:0px;font-size:12px;flex:1 1 130px;min-width:100px;max-width:190px">
+              <button class="refresh-btn" onclick="routingSaveGroup()" style="white-space:nowrap"><i class="bi bi-save"></i> Save Group</button>
+              <button class="refresh-btn" onclick="routingClearSelection()" style="white-space:nowrap">Clear</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="routingVirtual" style="font-size:12px;color:var(--text2);margin-bottom:8px">
+              Click models below to build an ordered group. Requests to <code>auto</code> try them in this order.
+            </div>
+            <div id="routingSelection" class="routing-selection"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-header">
+            <h3>Model Catalog</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:flex-end">
+              <input type="text" id="routingSearch" placeholder="Search model or provider..." style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 10px;border-radius:0px;font-size:12px;flex:1 1 130px;min-width:90px;max-width:190px" oninput="renderRoutingCatalog()">
+              <select id="routingProviderFilter" onchange="renderRoutingCatalog()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:0px;font-size:12px;flex:0 0 auto">
+                <option value="">All Providers</option>
+                <option value="__free__">Free models only</option>
+              </select>
+            </div>
+          </div>
+          <div class="card-body cd-table-wrap">
+            <table class="display responsive" style="width:100%">
+              <thead><tr><th>Model</th><th>Provider</th><th>Type</th><th>In Group</th></tr></thead>
+              <tbody id="routingTable"><tr><td colspan="4"><div class="loading">Loading catalog...</div></td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Routing Groups</h3>
+            <button class="refresh-btn" onclick="loadRouting()"><i class="bi bi-arrow-repeat"></i> Refresh</button>
+          </div>
+          <div class="card-body cd-table-wrap">
+            <table class="display responsive" style="width:100%">
+              <thead><tr><th>ID</th><th>Name</th><th>Virtual Model</th><th>Models</th><th>Default</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="routingGroups"><tr><td colspan="7"><div class="loading">Loading groups...</div></td></tr></tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -1100,7 +1277,7 @@
         <div class="card">
           <div class="card-header"><h3>Runtime Logs</h3>
             <div style="display:flex;gap:6px">
-              <button class="refresh-btn" onclick="document.getElementById('logViewer').innerHTML='<div class=loading>Loading logs...</div>';fetchLogs()">⟳ Refresh</button>
+              <button class="refresh-btn" onclick="document.getElementById('logViewer').innerHTML='<div class=loading>Loading logs...</div>';fetchLogs()"><i class="bi bi-arrow-repeat"></i> Refresh</button>
               <button class="refresh-btn" onclick="document.getElementById('logViewer').innerHTML=''">Clear</button>
             </div>
           </div>
@@ -1120,11 +1297,24 @@
           <div class="card-header"><h3>Provider Configuration</h3>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
               <span style="font-size:11px;color:var(--text2)" id="providerRefreshTime"></span>
-              <button class="refresh-btn" id="providerSyncBtn" onclick="syncAllModels()" style="white-space:nowrap;flex:0 0 auto">⟳ Sync</button>
-              <button class="refresh-btn" onclick="openProviderModal(null)" style="white-space:nowrap;flex:0 0 auto">+ New Provider</button>
+              <input type="text" id="providerSearch" placeholder="Search provider..." oninput="filterProviders()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 10px;border-radius:0;font-size:12px;flex:1 1 120px;min-width:100px;max-width:190px">
+              <select id="providerTypeFilter" onchange="filterProviders()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:0;font-size:12px">
+                <option value="">All Types</option>
+                <option value="openai">openai</option>
+                <option value="gemini">gemini</option>
+                <option value="anthropic">anthropic</option>
+                <option value="ollama">ollama</option>
+              </select>
+              <select id="providerStatusFilter" onchange="filterProviders()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:0;font-size:12px">
+                <option value="">All Status</option>
+                <option value="on">Enabled</option>
+                <option value="off">Disabled</option>
+              </select>
+              <button class="refresh-btn" id="providerSyncBtn" onclick="syncAllModels()" style="white-space:nowrap;flex:0 0 auto"><i class="bi bi-arrow-repeat"></i> Sync</button>
+              <button class="refresh-btn" onclick="openProviderModal(null)" style="white-space:nowrap;flex:0 0 auto"><i class="bi bi-plus-lg"></i> New Provider</button>
             </div>
           </div>
-          <div class="card-body"><table><thead><tr><th>Provider</th><th>Name</th><th>Type</th><th>Endpoint</th><th>Models</th><th>Priority</th><th>Req</th><th>Err</th><th>OK%</th><th>Status</th><th>Actions</th></tr></thead><tbody id="providerTable"><tr><td colspan="11"><div class="loading">Loading providers...</div></td></tr></tbody></table></div>
+          <div class="card-body cd-table-wrap"><table id="providerGrid" class="display responsive" style="width:100%"><thead><tr><th>Provider</th><th>Name</th><th>Type</th><th>Endpoint</th><th>Models</th><th>Priority</th><th>Req</th><th>Err</th><th>OK%</th><th>Actions</th></tr></thead><tbody id="providerTable"><tr><td colspan="10"><div class="loading">Loading providers...</div></td></tr></tbody></table></div>
         </div>
         <div class="card">
           <div class="card-header"><h3>Provider Model Distribution</h3></div>
@@ -1203,12 +1393,131 @@
           <div class="stat-card"><div class="stat-value" id="mcpToolErrors">—</div><div class="stat-label">Tool Errors</div></div>
         </div>
         <div class="card">
+          <div class="card-header"><h3>MCP Servers</h3>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+              <input type="text" id="mcpSearch" placeholder="Search MCP..." oninput="filterMcpServers()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 10px;font-size:12px;max-width:170px">
+              <button class="refresh-btn" onclick="syncMcpServers()" style="white-space:nowrap"><i class="bi bi-arrow-repeat"></i> Sync</button>
+              <button class="refresh-btn" onclick="openAddMcpModal()" style="white-space:nowrap"><i class="bi bi-plus-lg"></i> Add MCP</button>
+            </div>
+          </div>
+          <div class="card-body cd-table-wrap">
+            <table id="mcpServerTable" class="display responsive" style="width:100%">
+              <thead><tr><th>Name</th><th>Transport</th><th>Endpoint</th><th>Tools</th><th>Token</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="mcpServerTableBody"><tr><td colspan="7"><div class="loading">Loading MCP servers...</div></td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
           <div class="card-header"><h3>MCP Client Connections</h3></div>
           <div class="card-body"><div id="mcpClientsList"><div class="loading">Loading...</div></div></div>
         </div>
         <div class="card">
           <div class="card-header"><h3>Tool Usage</h3></div>
           <div class="card-body" style="overflow-x:auto"><table><thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Last Used</th><th>Status</th></tr></thead><tbody id="toolUsageTable"><tr><td colspan="5"><div class="loading">Loading...</div></td></tr></tbody></table></div>
+        </div>
+      </div>
+
+      <!-- ═══ PAGE: METRICS ═══ -->
+      <div class="page" id="page-metrics">
+        <div class="stats-grid" style="grid-template-columns:repeat(4,1fr);margin-bottom:16px">
+          <div class="stat-card"><div class="stat-value" id="metricTotalReq">—</div><div class="stat-label">Requests</div></div>
+          <div class="stat-card"><div class="stat-value metric-good" id="metricOk">—</div><div class="stat-label">Successful</div></div>
+          <div class="stat-card"><div class="stat-value metric-bad" id="metricFail">—</div><div class="stat-label">Failed</div></div>
+          <div class="stat-card"><div class="stat-value metric-warn" id="metricUnauth">—</div><div class="stat-label">Unauthorized</div></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Model Metrics</h3>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select id="metricRange" onchange="loadMetrics()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 8px;font-size:12px">
+                <option value="1h">Last hour</option>
+                <option value="24h" selected>Last 24 hours</option>
+                <option value="7d">Last 7 days</option>
+                <option value="30d">Last 30 days</option>
+              </select>
+              <button class="refresh-btn" onclick="loadMetrics()"><i class="bi bi-arrow-repeat"></i> Refresh</button>
+            </div>
+          </div>
+          <div class="card-body cd-table-wrap">
+            <table id="metricModelGrid" class="display responsive" style="width:100%">
+              <thead><tr><th>Model</th><th>Provider</th><th>Requests</th><th>OK</th><th>Failed</th><th>401</th><th>Avg ms</th><th>Max ms</th><th>Tokens</th><th>Share</th><th>Last used</th></tr></thead>
+              <tbody id="metricModelTable"><tr><td colspan="11"><div class="loading">Loading metrics...</div></td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Provider Usage</h3><span id="metricUpdated" style="font-size:11px;color:var(--text2)"></span></div>
+          <div class="card-body">
+            <div style="max-height:260px;margin-bottom:16px"><canvas id="metricProviderChart"></canvas></div>
+            <div class="cd-table-wrap">
+              <table id="metricProviderGrid" class="display responsive" style="width:100%">
+                <thead><tr><th>Provider</th><th>Requests</th><th>OK</th><th>Failed</th><th>401</th><th>Avg ms</th><th>Tokens</th><th>Share</th><th>Last used</th></tr></thead>
+                <tbody id="metricProviderTable"><tr><td colspan="9"><div class="loading">Loading...</div></td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ═══ PAGE: DATABASE ═══ -->
+      <div class="page" id="page-database">
+        <div class="stats-grid" style="grid-template-columns:repeat(3,1fr);margin-bottom:16px">
+          <div class="stat-card"><div class="stat-value" id="dbSize">—</div><div class="stat-label">Database Size</div></div>
+          <div class="stat-card"><div class="stat-value" id="dbTableCount">—</div><div class="stat-label">Tables</div></div>
+          <div class="stat-card"><div class="stat-value" id="dbBackupCount">—</div><div class="stat-label">Backups</div></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Backup / Export / Import</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="refresh-btn" onclick="createDbBackup()"><i class="bi bi-hdd"></i> Backup now</button>
+              <button class="refresh-btn" onclick="exportDb()"><i class="bi bi-download"></i> Export JSON</button>
+              <button class="refresh-btn" onclick="document.getElementById('dbImportFile').click()"><i class="bi bi-upload"></i> Import JSON</button>
+              <input type="file" id="dbImportFile" accept="application/json,.json" style="display:none" onchange="importDb(this)">
+            </div>
+          </div>
+          <div class="card-body" style="font-size:12px;color:var(--text2)">
+            <span id="dbInfoLine">Loading database info...</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Tables</h3>
+            <button class="refresh-btn" onclick="loadDatabase()"><i class="bi bi-arrow-repeat"></i> Refresh</button>
+          </div>
+          <div class="card-body cd-table-wrap">
+            <table id="dbTableGrid" class="display responsive" style="width:100%">
+              <thead><tr><th>Table</th><th>Rows</th><th>Columns</th><th>Actions</th></tr></thead>
+              <tbody id="dbTableList"><tr><td colspan="4"><div class="loading">Loading tables...</div></td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Data Viewer</h3>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <select id="dbTableSelect" onchange="dbViewFirstPage()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 8px;font-size:12px"></select>
+              <input type="text" id="dbSearch" placeholder="Search rows..." oninput="dbViewFirstPage()" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 10px;font-size:12px;max-width:170px">
+            </div>
+          </div>
+          <div class="card-body cd-table-wrap">
+            <table id="dbRowsGrid" class="display nowrap" style="width:100%">
+              <thead><tr><th>—</th></tr></thead>
+              <tbody id="dbRows"><tr><td><div class="loading">Select a table...</div></td></tr></tbody>
+            </table>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:11px;color:var(--text2)">
+              <span id="dbPageInfo"></span>
+              <div style="display:flex;gap:6px">
+                <button class="db-btn" onclick="dbPrevPage()">Prev</button>
+                <button class="db-btn" onclick="dbNextPage()">Next</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h3>Backups</h3></div>
+          <div class="card-body cd-table-wrap">
+            <table id="dbBackupGrid" class="display responsive" style="width:100%">
+              <thead><tr><th>File</th><th>Size</th><th>Created</th><th>Download</th></tr></thead>
+              <tbody id="dbBackupList"><tr><td colspan="4"><div class="loading">Loading backups...</div></td></tr></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -1262,7 +1571,7 @@
         <div class="card">
           <div class="card-header"><h3>Runtime Configuration</h3>
             <div style="display:flex;gap:6px">
-              <button class="refresh-btn" onclick="loadConfig()">⟳ Reload</button>
+              <button class="refresh-btn" onclick="loadConfig()"><i class="bi bi-arrow-repeat"></i> Reload</button>
             </div>
           </div>
           <div class="card-body"><table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody id="configTable"><tr><td colspan="2"><div class="loading">Loading config...</div></td></tr></tbody></table></div>
@@ -1331,7 +1640,28 @@
     let providerDataCache = null;
     let agentStatus = {};
     let agentModelsCache = null; // Cache for available models for agent dropdown
+    // A Smart Route group is a real model with a canonical id (auto:<id>).
+    // The display name may be the stable default alias "auto"; mapping must
+    // always send the canonical id so the agent is pinned to that group.
+    function agentModelValue(m) {
+      return m.modelId || m.model_id || m.model || m.name || m.id;
+    }
+    function agentModelLabel(m) {
+      const value = agentModelValue(m);
+      const display = m.model || m.name || value;
+      return display && display !== value ? display + ' (' + value + ')' : value;
+    }
     let modelDisabledSet = new Set(); // "provider::name" disabled models
+
+    // Provider/model names come from remote APIs, so they are untrusted text.
+    function escHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     const savedAdminToken = sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '';
     if (savedAdminToken) {
@@ -1388,7 +1718,8 @@
       const titles = { dashboard:'Dashboard', agents:'Agents', models:'Models',
         sessions:'Sessions', logs:'Runtime Logs', providers:'Providers',
         chat:'Agent Chat', usage:'Usage Stats', mcp:'MCP & Tools',
-        transport:'Transport',
+        metrics:'Model Metrics', database:'Database',
+        transport:'Transport', routing:'Routing',
         ssot:'SSOT Status', config:'Config', about:'About' };
       document.getElementById('pageTitle').textContent = titles[page] || page;
 
@@ -1400,11 +1731,14 @@
       if (page === 'dashboard') loadDashboard();
       else if (page === 'agents') loadAgents();
       else if (page === 'models') loadModels();
+      else if (page === 'routing') loadRouting();
       else if (page === 'sessions') loadSessions();
       else if (page === 'logs') fetchLogs();
       else if (page === 'providers') loadProviders();
       else if (page === 'usage') loadUsageStats();
-      else if (page === 'mcp') loadMcpTools();
+      else if (page === 'mcp') { loadMcpTools(); loadMcpServers(); }
+      else if (page === 'metrics') loadMetrics();
+      else if (page === 'database') loadDatabase();
       else if (page === 'transport') loadTransports();
       else if (page === 'ssot') loadSsotStatus();
       else if (page === 'config') loadConfig();
@@ -1523,7 +1857,8 @@
 
     function fmtTime(ts) {
       const d = new Date(ts);
-      return d.toLocaleTimeString('bn-BD', { hour:'2-digit', minute:'2-digit', second:'2-digit' });
+      // English locale: the panel is English-only, so no Bengali numerals.
+      return d.toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit', second:'2-digit', hour12: false });
     }
 
     function fmtUptime(sec) {
@@ -1545,6 +1880,76 @@
     // ═══════════════════════════════════════════════
     //  DASHBOARD
     // ═══════════════════════════════════════════════
+    // ═══════════════════════════════════════════════
+    //  CDN HELPERS — DataTables / SweetAlert2 / icons
+    // ═══════════════════════════════════════════════
+    const hasDataTables = () => !!(window.jQuery && jQuery.fn && jQuery.fn.DataTable);
+    const hasSwal = () => typeof window.Swal !== 'undefined';
+
+    // Re-init on every render: rows are replaced by innerHTML, so a stale
+    // DataTables instance would show the previous dataset.
+    function initCdTable(selector, options) {
+      if (!hasDataTables()) return null;
+      if (!document.querySelector(selector)) return null;
+      try {
+        if (jQuery.fn.dataTable.isDataTable(selector)) {
+          jQuery(selector).DataTable().destroy();
+        }
+        return jQuery(selector).DataTable(Object.assign({
+          responsive: true,
+          pageLength: 25,
+          lengthMenu: [10, 25, 50, 100],
+          autoWidth: false,
+          order: [],
+          language: {
+            search: '',
+            searchPlaceholder: 'Search table...',
+            emptyTable: 'No rows',
+            info: '_START_–_END_ of _TOTAL_',
+            lengthMenu: '_MENU_ per page',
+            paginate: { previous: 'Prev', next: 'Next' }
+          }
+        }, options || {}));
+      } catch (e) {
+        console.warn('DataTables init failed:', selector, e && e.message);
+        return null;
+      }
+    }
+
+    function toastOk(message) {
+      if (hasSwal()) {
+        Swal.fire({ toast: true, position: 'bottom-end', icon: 'success', title: String(message), showConfirmButton: false, timer: 3500, background: '#161b22', color: '#e6edf3' });
+      } else {
+        showToast(message, 'ok');
+      }
+    }
+
+    function toastErr(message) {
+      if (hasSwal()) {
+        Swal.fire({ toast: true, position: 'bottom-end', icon: 'error', title: String(message), showConfirmButton: false, timer: 5000, background: '#161b22', color: '#e6edf3' });
+      } else {
+        showToast(message, 'err');
+      }
+    }
+
+    async function confirmAction(message) {
+      if (hasSwal()) {
+        const res = await Swal.fire({ title: 'Confirm', text: message, icon: 'warning', showCancelButton: true, confirmButtonText: 'Yes', cancelButtonText: 'Cancel', background: '#161b22', color: '#e6edf3' });
+        return !!(res && res.isConfirmed);
+      }
+      return confirm(message);
+    }
+
+    function revealProviderField(btn) {
+      const label = btn.getAttribute('data-label') || 'Value';
+      const value = btn.getAttribute('data-value') || '—';
+      if (hasSwal()) {
+        Swal.fire({ title: label, text: value, icon: 'info', background: '#161b22', color: '#e6edf3', confirmButtonText: 'Close' });
+      } else {
+        showToast(label + ': ' + value, 'ok');
+      }
+    }
+
     async function loadDashboard() {
       const [health, identity, norm, cfg, publicAgents] = await Promise.all([
         apiFetch('/health'), apiFetch('/identity'), apiFetch('/api/normalize-list'), apiFetch('/api/config'), apiFetch('/api/agents')
@@ -1656,9 +2061,9 @@
       let modelOptions = '<option value="">-- Select Model --</option>';
       if (agentModelsCache) {
         agentModelsCache.forEach(m => {
-          const modelName = m.model || m.name || m.id;
+          const modelName = agentModelValue(m);
           const provider = m.provider || 'unknown';
-          const displayName = `${modelName} (${provider})`;
+          const displayName = `${agentModelLabel(m)} (${provider})`;
           modelOptions += `<option value="${modelName}">${displayName}</option>`;
         });
       }
@@ -1723,7 +2128,7 @@
           const model = select ? select.value : '';
           
           if (!model) {
-            alert('Please select a model first');
+            toastErr('Please select a model first');
             return;
           }
           
@@ -1769,7 +2174,7 @@
         });
         const result = await response.json().catch(() => ({}));
         if (response.status === 401) {
-          alert('Failed to save model: ' + handleUnauthorized());
+          toastErr('Failed to save model: ' + handleUnauthorized());
           loadAgents();
           return;
         }
@@ -1791,13 +2196,14 @@
               select.style.borderColor = 'var(--border)';
             }, 1000);
           }
+          toastOk('Model mapped: ' + agentId + ' → ' + model);
           loadAgents();
         } else {
-          alert('Failed to save model: ' + (result.error || 'Unknown error'));
+          toastErr('Failed to save model: ' + (result.error || 'Unknown error'));
           loadAgents();
         }
       } catch (e) {
-        alert('Error saving model: ' + e.message);
+        toastErr('Error saving model: ' + e.message);
         loadAgents();
       }
     }
@@ -1806,16 +2212,18 @@
     //  MODELS
     // ═══════════════════════════════════════════════
     async function loadModels() {
-      const data = await apiFetch('/api/normalize-list');
+      // DB-backed catalog: only models a live provider sync stored. Call
+      // counts come from request_log for the last 7 days.
+      const data = await apiFetch('/api/admin/models?range=7d&include=virtual');
       if (data.error) {
-        document.getElementById('modelTable').innerHTML = '<tr><td colspan="6" style="color:var(--red)">Failed: ' + data.error + '</td></tr>';
+        document.getElementById('modelTable').innerHTML = '<tr><td colspan="6" style="color:var(--red)">Failed: ' + escHtml(data.error) + '</td></tr>';
         return;
       }
       const models = data.models || [];
       const providers = data.providers || [];
-      // disabled list from server (POST /api/admin/models toggles it)
+      // enabled comes straight from SQLite; no separate disabled list needed.
       modelDisabledSet = new Set(
-        (data.disabledModels || []).map(d => (d.provider || '') + '::' + (d.name || ''))
+        models.filter(m => Number(m.enabled) === 0).map(m => (m.provider || '') + '::' + (m.name || ''))
       );
 
       // Stats
@@ -1824,13 +2232,14 @@
       document.getElementById('modelTypeChat').textContent = models.filter(m => (m.type || 'chat') === 'chat').length;
       document.getElementById('modelTypeOther').textContent = models.filter(m => (m.type || 'chat') !== 'chat').length;
 
-      // Provider filter
+      // Provider filter (value = provider id, label = display name)
       const filterSel = document.getElementById('modelProviderFilter');
       const currentFilter = filterSel.value;
       filterSel.innerHTML = '<option value="">All Providers</option>';
-      [...new Set(models.map(m => m.provider))].filter(Boolean).forEach(p => {
+      providers.forEach(p => {
         const opt = document.createElement('option');
-        opt.value = p; opt.textContent = p;
+        opt.value = p.id;
+        opt.textContent = p.name || p.id;
         filterSel.appendChild(opt);
       });
       filterSel.value = currentFilter || '';
@@ -1844,13 +2253,11 @@
       const filtered = models.filter(m => {
         if (search) {
           const q = search.toLowerCase();
-          // Normalized rows carry model/apiModel/providerName; id/name alone
-          // made name search miss every provider row.
-          const id = (m.model || m.id || m.name || '').toLowerCase();
-          const api = (m.apiModel || '').toLowerCase();
-          const prov = (m.provider || '').toLowerCase();
-          const provName = (m.providerName || '').toLowerCase();
-          if (!id.includes(q) && !api.includes(q) && !prov.includes(q) && !provName.includes(q)) return false;
+          const name = String(m.name || '').toLowerCase();
+          const api = String(m.api_model || '').toLowerCase();
+          const prov = String(m.provider || '').toLowerCase();
+          const provName = String(m.provider_name || '').toLowerCase();
+          if (!name.includes(q) && !api.includes(q) && !prov.includes(q) && !provName.includes(q)) return false;
         }
         const provFilter = document.getElementById('modelProviderFilter')?.value;
         if (provFilter && m.provider !== provFilter) return false;
@@ -1858,43 +2265,287 @@
       });
       document.getElementById('modelTable').innerHTML = filtered.length
         ? filtered.map((m, i) => {
-            const name = m.model || m.id || m.name || '—';
+            const name = m.name || '—';
+            const api = m.api_model || name;
+            const modelId = m.model_id || m.model || name;
             const key = (m.provider || '') + '::' + name;
-            const off = modelDisabledSet.has(key) || m.enabled === false;
+            const off = modelDisabledSet.has(key) || Number(m.enabled) === 0;
+            const calls = Number(m.requests) || 0;
+            const avg = Number(m.avg_ms) || 0;
+            const prov = m.provider_name || m.provider || '—';
+            const type = m.type || 'chat';
+            const groupTag = m.virtual
+              ? ' <span class="tag tag-green" title="Smart Route group #' + escHtml(String(m.group_id || '')) + '">group</span>'
+              : '';
+            // Name is printed once; the API name appears only when it differs.
+            const apiLine = api && api !== name
+              ? '<div class="model-api">' + escHtml(api) + '</div>'
+              : '';
             return `
-          <tr style="${off ? 'opacity:.55' : ''}">
+          <tr class="${off ? 'row-off' : ''}">
             <td>${i + 1}</td>
-            <td><code>${name}</code></td>
-            <td>${m.providerName || m.provider || '—'}</td>
-            <td style="font-size:11px;color:var(--text2)">${m.apiModel || m.model || m.name || '—'}</td>
-            <td><span class="tag tag-blue">${m.type || 'chat'}</span></td>
+            <td><code>${escHtml(name)}</code>${groupTag}${apiLine}</td>
+            <td>${escHtml(prov)}</td>
+            <td><span class="tag tag-blue">${escHtml(type)}</span></td>
+            <td>${calls}${avg ? '<span class="model-meta">' + avg + 'ms</span>' : ''}</td>
             <td>
-              ${off ? '<span class="tag tag-red">Off</span>' : '<span class="tag tag-green">On</span>'}
-              <button class="refresh-btn" onclick="toggleModelEnabled('${(m.provider || '').replace(/'/g, "\\'")}', '${String(name).replace(/'/g, "\\'")}', ${off ? 1 : 0})" style="padding:2px 6px;font-size:10px;margin-left:4px;">${off ? 'Enable' : 'Disable'}</button>
+              <label class="model-switch" title="${off ? 'Disabled — click to enable' : 'Enabled — click to disable'}">
+                <input type="checkbox" ${off ? '' : 'checked'} aria-label="Toggle ${escHtml(name)}"
+                  onchange="toggleModelEnabled('${String(m.provider || '').replace(/'/g, "\\'")}', '${String(modelId).replace(/'/g, "\\'")}', this.checked ? 1 : 0)">
+                <span></span>
+              </label>
             </td>
           </tr>`;
           }).join('')
         : '<tr><td colspan="6" style="text-align:center;color:var(--text2)">No matching models</td></tr>';
+      initCdTable('#modelGrid', { order: [[1, 'asc']], columnDefs: [{ targets: 0, width: '42px', orderable: false }] });
     }
 
     // Toggle a single model on/off — POST /api/admin/models (persisted in SQLite)
     async function toggleModelEnabled(provider, name, enable) {
-      if (!enable && !confirm('Disable model "' + name + '" (' + provider + ')? It will be skipped in all requests.')) return;
+      if (!enable && !(await confirmAction('Disable model "' + name + '" (' + provider + ')? It will be skipped in all requests.'))) return;
       try {
         const r = await apiFetch('/api/admin/models', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ provider, name, enabled: enable ? 1 : 0 })
         });
-        if (r.error) { alert('Failed: ' + r.error); return; }
+        if (r.error) { toastErr('Model toggle failed: ' + r.error); return; }
+        toastOk('Model "' + name + '" ' + (enable ? 'enabled' : 'disabled'));
         await loadModels();
-      } catch (e) { alert('Error: ' + e.message); }
+      } catch (e) { toastErr('Model toggle error: ' + e.message); }
     }
 
     function filterModels() {
       if (modelDataCache) {
         renderModelTable(modelDataCache, document.getElementById('modelSearch')?.value || '');
       }
+    }
+
+    // ═══════════════════════════════════════════════
+    //  ROUTING / SMART ROUTE
+    // ═══════════════════════════════════════════════
+    let routingCatalog = [];
+    let routingProviders = [];
+    let routingGroups = [];
+    let routingSelection = [];
+    let routingEditingId = null;
+
+    // "free" is a naming convention on OpenAI-compatible catalogs, not a
+    // database flag: match it in the model name, api name or provider label.
+    function routingIsFree(m) {
+      const hay = ((m.name || '') + ' ' + (m.api_model || '') + ' ' + (m.provider || '') + ' ' + (m.provider_name || '')).toLowerCase();
+      return hay.includes('free');
+    }
+
+    async function loadRouting() {
+      const data = await apiFetch('/api/admin/routing');
+      if (data.error) {
+        document.getElementById('routingGroups').innerHTML = '<tr><td colspan="7" style="color:var(--red)">Failed: ' + escHtml(data.error) + '</td></tr>';
+        return;
+      }
+      routingGroups = data.groups || [];
+      const catalog = await apiFetch('/api/admin/models?range=all');
+      if (catalog.error) {
+        document.getElementById('routingTable').innerHTML = '<tr><td colspan="4" style="color:var(--red)">Catalog failed: ' + escHtml(catalog.error) + '</td></tr>';
+      } else {
+        routingCatalog = catalog.models || [];
+        routingProviders = catalog.providers || [];
+      }
+      const sel = document.getElementById('routingProviderFilter');
+      const keep = sel.value;
+      sel.innerHTML = '<option value="">All Providers</option><option value="__free__">Free models only</option>';
+      routingProviders.forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.name || p.id;
+        sel.appendChild(opt);
+      });
+      sel.value = keep || '';
+      renderRoutingCatalog();
+      renderRoutingSelection();
+      renderRoutingGroups();
+    }
+
+    function renderRoutingSelection() {
+      const box = document.getElementById('routingSelection');
+      if (!box) return;
+      if (!routingSelection.length) {
+        box.innerHTML = '<span style="font-size:12px;color:var(--text2)">No model selected yet.</span>';
+      } else {
+        box.innerHTML = routingSelection.map((s, i) =>
+          '<span class="routing-chip" data-index="' + i + '">' +
+            '<b>' + (i + 1) + '.</b> ' + escHtml(s.model) +
+            ' <small>' + escHtml(s.provider_name || s.provider) + '</small>' +
+            ' <button class="icon-btn" data-remove="' + i + '" aria-label="Remove ' + escHtml(s.model) + '"><i class="bi bi-x"></i></button>' +
+          '</span>'
+        ).join('');
+        box.querySelectorAll('button[data-remove]').forEach(btn => {
+          btn.addEventListener('click', () => routingToggleModel(routingSelection[Number(btn.dataset.remove)].provider, routingSelection[Number(btn.dataset.remove)].model));
+        });
+      }
+      const virtual = document.getElementById('routingVirtual');
+      if (virtual) {
+        virtual.innerHTML = routingEditingId
+          ? 'Editing group <code>auto:' + routingEditingId + '</code> — the order below is the try order.'
+          : 'New group — the first saved group becomes <code>auto</code>; later ones are <code>auto:&lt;id&gt;</code>.';
+      }
+    }
+
+    function renderRoutingCatalog() {
+      const body = document.getElementById('routingTable');
+      if (!body) return;
+      const q = (document.getElementById('routingSearch')?.value || '').trim().toLowerCase();
+      const provider = document.getElementById('routingProviderFilter')?.value || '';
+      // The free filter lives inside the provider dropdown, so it is a
+      // dropdown value rather than a separate checkbox.
+      const freeOnly = provider === '__free__';
+      const chosen = new Set(routingSelection.map(s => s.provider + '::' + s.model));
+      const rows = routingCatalog.filter(m => {
+        if (provider && !freeOnly && m.provider !== provider) return false;
+        if (freeOnly && !routingIsFree(m)) return false;
+        if (!q) return true;
+        return ((m.name || '') + ' ' + (m.api_model || '') + ' ' + (m.provider || '') + ' ' + (m.provider_name || '')).toLowerCase().includes(q);
+      });
+      if (!rows.length) {
+        body.innerHTML = '<tr><td colspan="4"><div class="loading">No model matches this filter.</div></td></tr>';
+        return;
+      }
+      body.innerHTML = rows.map(m => {
+        const inGroup = chosen.has(m.provider + '::' + m.name);
+        return '<tr class="' + (inGroup ? 'routing-row-selected' : '') + '" data-provider="' + escHtml(m.provider) + '" data-model="' + escHtml(m.name) + '">' +
+          '<td>' + escHtml(m.name) + (m.api_model && m.api_model !== m.name ? '<div class="model-meta">' + escHtml(m.api_model) + '</div>' : '') + '</td>' +
+          '<td>' + escHtml(m.provider_name || m.provider) + '</td>' +
+          '<td><span class="tag tag-blue">' + escHtml(m.type || 'chat') + '</span></td>' +
+          '<td>' + (inGroup ? '<span class="status-dot" style="background:var(--blue)" title="In group"></span>' : '<span class="status-dot off" title="Not in group"></span>') + '</td>' +
+        '</tr>';
+      }).join('');
+      body.querySelectorAll('tr[data-model]').forEach(tr => {
+        tr.style.cursor = 'pointer';
+        tr.addEventListener('click', () => routingToggleModel(tr.dataset.provider, tr.dataset.model));
+      });
+    }
+
+    function routingToggleModel(provider, model) {
+      const idx = routingSelection.findIndex(s => s.provider === provider && s.model === model);
+      if (idx >= 0) routingSelection.splice(idx, 1);
+      else {
+        const meta = routingCatalog.find(m => m.provider === provider && m.name === model) || {};
+        routingSelection.push({ provider, model, provider_name: meta.provider_name || provider, type: meta.type || 'chat' });
+      }
+      renderRoutingSelection();
+      renderRoutingCatalog();
+    }
+
+    function routingClearSelection() {
+      routingSelection = [];
+      routingEditingId = null;
+      const nameInput = document.getElementById('routingGroupName');
+      if (nameInput) nameInput.value = '';
+      renderRoutingSelection();
+      renderRoutingCatalog();
+    }
+
+    async function routingAction(body) {
+      const r = await apiFetch('/api/admin/routing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (r.error) { toastErr('Routing action failed: ' + r.error); return null; }
+      return r;
+    }
+
+    async function routingSaveGroup() {
+      if (!routingSelection.length) { toastErr('Select at least one model first'); return; }
+      const name = document.getElementById('routingGroupName').value.trim();
+      const r = await routingAction({
+        action: 'save',
+        id: routingEditingId,
+        name,
+        models: routingSelection.map(s => ({ provider: s.provider, model: s.model }))
+      });
+      if (!r) return;
+      toastOk('Group saved as ' + ((r.group && r.group.virtualModel) || 'auto'));
+      routingEditingId = null;
+      routingSelection = [];
+      document.getElementById('routingGroupName').value = '';
+      await loadRouting();
+    }
+
+    function routingEditGroup(id) {
+      const group = routingGroups.find(g => Number(g.id) === Number(id));
+      if (!group) return;
+      routingEditingId = Number(id);
+      routingSelection = (group.models || []).map(entry => {
+        const meta = routingCatalog.find(m => m.provider === entry.provider && m.name === entry.model) || {};
+        return { provider: entry.provider, model: entry.model, provider_name: meta.provider_name || entry.provider, type: meta.type || 'chat' };
+      });
+      document.getElementById('routingGroupName').value = group.name || '';
+      renderRoutingSelection();
+      renderRoutingCatalog();
+    }
+
+    async function routingSetDefault(id) {
+      const r = await routingAction({ action: 'default', id });
+      if (!r) return;
+      toastOk('Default auto group is now auto:' + id);
+      await loadRouting();
+    }
+
+    async function routingToggleGroup(id) {
+      const group = routingGroups.find(g => Number(g.id) === Number(id));
+      if (!group) return;
+      const r = await routingAction({ action: 'toggle', id, enabled: !group.enabled });
+      if (!r) return;
+      toastOk('Group ' + id + (group.enabled ? ' disabled' : ' enabled'));
+      await loadRouting();
+    }
+
+    async function routingDeleteGroup(id) {
+      if (!(await confirmAction('Delete routing group ' + id + '?'))) return;
+      const r = await routingAction({ action: 'delete', id });
+      if (!r) return;
+      toastOk('Group ' + id + ' deleted');
+      await loadRouting();
+    }
+
+    function renderRoutingGroups() {
+      const body = document.getElementById('routingGroups');
+      if (!body) return;
+      if (!routingGroups.length) {
+        body.innerHTML = '<tr><td colspan="7"><div class="loading">No group yet. Select models above and save one.</div></td></tr>';
+        return;
+      }
+      body.innerHTML = routingGroups.map(g =>
+        '<tr data-id="' + g.id + '">' +
+          '<td>' + g.id + '</td>' +
+          '<td>' + escHtml(g.name) + '</td>' +
+          '<td><code>' + escHtml(g.virtualModel) + '</code></td>' +
+          '<td>' + g.modelCount + '</td>' +
+          '<td>' + (g.isDefault ? '<span class="status-dot on" title="Default"></span>' : '<span class="status-dot off" title="Not default"></span>') + '</td>' +
+          '<td>' + (g.enabled ? '<span class="status-dot on" title="Enabled"></span>' : '<span class="status-dot fail" title="Disabled"></span>') + '</td>' +
+          '<td style="white-space:nowrap">' +
+            '<button class="icon-btn" data-act="edit" aria-label="Edit group"><i class="bi bi-pencil"></i></button>' +
+            '<button class="icon-btn" data-act="default" aria-label="Make default"><i class="bi bi-star"></i></button>' +
+            '<button class="icon-btn" data-act="toggle" aria-label="Enable or disable"><i class="bi bi-power"></i></button>' +
+            '<button class="icon-btn" data-act="delete" aria-label="Delete group"><i class="bi bi-trash"></i></button>' +
+          '</td>' +
+        '</tr>'
+      ).join('');
+      body.querySelectorAll('tr[data-id]').forEach(tr => {
+        const id = Number(tr.dataset.id);
+        tr.querySelectorAll('button[data-act]').forEach(btn => {
+          btn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const act = btn.dataset.act;
+            if (act === 'edit') routingEditGroup(id);
+            else if (act === 'default') routingSetDefault(id);
+            else if (act === 'toggle') routingToggleGroup(id);
+            else if (act === 'delete') routingDeleteGroup(id);
+          });
+        });
+      });
     }
 
     // ═══════════════════════════════════════════════
@@ -1959,12 +2610,17 @@
     async function loadProviders() {
       const data = await apiFetch('/api/normalize-list');
       if (data.error) {
-        document.getElementById('providerTable').innerHTML = '<tr><td colspan="11" style="color:var(--red)">Failed: ' + data.error + '</td></tr>';
+        document.getElementById('providerTable').innerHTML = '<tr><td colspan="10" style="color:var(--red)">Failed: ' + data.error + '</td></tr>';
         return;
       }
       const providerMap = {};
       (data.providers || []).forEach(p => { providerMap[p.id] = Object.assign({}, p); });
-      const allModels = data.models || [];
+      // Model counts come from the DB catalog (written by a live sync), not
+      // from the env-merged in-memory config.
+      const dbList = await apiFetch('/api/admin/models?range=all');
+      const dbModels = (dbList && Array.isArray(dbList.models)) ? dbList.models : [];
+      const dbCounts = {};
+      dbModels.forEach(m => { dbCounts[m.provider] = (dbCounts[m.provider] || 0) + 1; });
 
       // GET /api/admin/providers is the richer source: DB/env key origin,
       // socket path, model count and normalized priority. It needs the admin
@@ -1982,7 +2638,7 @@
 
       // Stats
       document.getElementById('provTotal').textContent = providers.length;
-      document.getElementById('provModels').textContent = allModels.length;
+      document.getElementById('provModels').textContent = dbModels.length;
       document.getElementById('provActive').textContent = providers.filter(p => p.enabled !== false).length;
       const priorities = providers.map(p => Number(p.priority)).sort((a, b) => a - b);
       const contiguous = priorities.every((n, i) => n === i + 1);
@@ -1992,58 +2648,60 @@
       document.getElementById('providerRefreshTime').textContent = 'updated ' + fmtTime(Date.now());
 
       if (!providers.length) {
-        document.getElementById('providerTable').innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text2)">No providers registered — add one or check .env</td></tr>';
+        document.getElementById('providerTable').innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--text2)">No providers registered — add one or check .env</td></tr>';
         document.getElementById('providerChart').innerHTML = '';
         return;
       }
 
-      // Table — key origin, endpoint and enable/disable/edit/delete per row.
+      // Table — endpoint/env behind icons, state by colour only.
       document.getElementById('providerTable').innerHTML = providers.map(p => {
         const on = p.enabled !== false;
-        const modelCount = Array.isArray(p.models) ? p.models.length : (Number(p.models) || 0);
-        const keyBadge = p.keySource === 'db'
-          ? '<span class="tag tag-green">key: DB</span>'
-          : p.keySource === 'env'
-            ? '<span class="tag tag-blue">key: env</span>'
-            : p.requiresKey
-              ? '<span class="tag tag-red">key: missing</span>'
-              : '<span class="tag tag-purple">no key needed</span>';
-        const endpoint = p.socketPath
-          ? '<code title="' + String(p.socketPath).replace(/"/g, '&quot;') + '">UDS ' + String(p.socketPath).slice(0, 34) + '</code>'
-          : (p.baseUrl ? String(p.baseUrl).slice(0, 40) + (String(p.baseUrl).length > 40 ? '…' : '') : '—');
-        const canDelete = p.source === 'db' && !['opencode', 'groq', 'gemini', 'ollama'].includes(p.id);
-        const toggle = p.envDisabled
-          ? '<span class="tag tag-orange" title="Disabled by .env; change the env flag and restart">env locked</span>'
-          : `<button class="refresh-btn" onclick="toggleProvider('${String(p.id).replace(/'/g, "\\'")}', ${on ? 0 : 1})" style="padding:2px 6px;font-size:10px;margin-left:4px;">${on ? 'Disable' : 'Enable'}</button>`;
+        const modelCount = dbCounts[p.id] || 0;
+        const endpointValue = p.socketPath ? 'UDS ' + p.socketPath : (p.baseUrl || '');
+        const envValue = 'source: ' + (p.source || 'env') +
+          ' · credential: ' + (p.keySource || (p.hasKey ? 'set' : 'none')) +
+          (p.requiresKey ? '' : ' · not required');
+        const canDelete = p.source === 'db' && !p.builtin;
+        const envLocked = !!p.envDisabled;
+        const toggleLabel = envLocked
+          ? 'Locked by .env; change the env flag and restart'
+          : (on ? 'Enabled — click to disable' : 'Disabled — click to enable');
+        const errColor = Number(p.errors) > 0 ? 'var(--red)' : 'var(--text2)';
         return `
-        <tr style="${on ? '' : 'opacity:.55'}">
-          <td><strong>${p.id}</strong></td>
-          <td>${p.displayName || p.name || '—'}${p.displayName && p.name && p.displayName !== p.name ? '<div style="font-size:10px;color:var(--text2)">' + p.name + '</div>' : ''}
-            <div style="margin-top:3px">${keyBadge}</div>
-            <div style="font-size:10px;color:var(--text2)">${p.source === 'db' ? 'DB-managed' : 'from .env'}</div></td>
-          <td><span class="tag tag-blue">${p.type || 'openai'}</span></td>
-          <td style="font-size:11px;font-family:monospace">${endpoint}</td>
+        <tr data-provider="${String(p.id).replace(/"/g, '&quot;')}" data-type="${String(p.type || 'openai').toLowerCase()}" data-enabled="${on ? '1' : '0'}" data-search="${String([p.id, p.displayName, p.name, p.type, p.baseUrl, p.socketPath].filter(Boolean).join(' ')).replace(/"/g, '&quot;').toLowerCase()}" style="${on ? '' : 'opacity:.72'}">
+          <td><strong>${escHtml(p.id)}</strong></td>
+          <td>${escHtml(p.displayName || p.name || '—')}${p.displayName && p.name && p.displayName !== p.name ? '<div style="font-size:10px;color:var(--text2)">' + escHtml(p.name) + '</div>' : ''}
+            <div style="margin-top:3px;display:flex;gap:6px;align-items:center">
+              ${p.hasKey ? '<i class="bi bi-key-fill" title="API key stored (' + escHtml(p.keySource || 'set') + ')" style="color:' + (p.keySource === 'env' ? 'var(--blue)' : 'var(--green)') + '"></i>' : (p.requiresKey ? '<i class="bi bi-key" title="No API key" style="color:var(--red)"></i>' : '<i class="bi bi-unlock" title="Key not required" style="color:var(--text2)"></i>')}
+              ${p.source === 'db' ? '<i class="bi bi-database" title="DB-managed" style="color:var(--blue)"></i>' : '<i class="bi bi-file-earmark-code" title="from .env" style="color:var(--text2)"></i>'}
+            </div></td>
+          <td><span class="tag tag-blue">${escHtml(p.type || 'openai')}</span></td>
+          <td>
+            ${endpointValue
+              ? `<button class="icon-btn" title="Show endpoint" data-label="Endpoint" data-value="${escHtml(endpointValue)}" onclick="revealProviderField(this)"><i class="bi bi-link-45deg"></i></button>`
+              : '<span class="icon-btn" style="opacity:.3"><i class="bi bi-link-45deg"></i></span>'}
+            <button class="icon-btn" title="Show environment and key source" data-label="Environment" data-value="${escHtml(envValue)}" onclick="revealProviderField(this)"><i class="bi bi-key"></i></button>
+          </td>
           <td>${modelCount}</td>
           <td><span class="tag ${modelCount ? 'tag-green' : 'tag-orange'}">${p.priority != null ? p.priority : '—'}</span></td>
           <td><strong>${p.requests || 0}</strong></td>
-          <td><span class="tag ${p.errors > 0 ? 'tag-red' : 'tag-green'}">${p.errors || 0}</span></td>
+          <td><span style="color:${errColor}">${p.errors || 0}</span></td>
           <td>${p.success_pct == null ? '<span style="color:var(--text2)">—</span>' : '<strong style="color:' + (p.success_pct >= 90 ? 'var(--green)' : (p.success_pct >= 60 ? 'var(--orange)' : 'var(--red)')) + '">' + p.success_pct + '%</strong>'}<div style="font-size:10px;color:var(--text2)">${p.last_used ? ago(p.last_used) : 'never used'}</div></td>
-          <td>
-            ${on ? (p.healthy === false ? '<span class="tag tag-red">Failing</span>' : '<span class="tag tag-green">Online</span>') : '<span class="tag tag-red">Off</span>'}
-            ${p.last_error ? '<div style="font-size:10px;color:var(--red);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + String(p.last_error).replace(/"/g, "'") + '">' + String(p.last_error).slice(0, 40) + '</div>' : ''}
-            ${toggle}
-          </td>
           <td style="white-space:nowrap">
-            <button class="refresh-btn" onclick="openProviderModal('${String(p.id).replace(/'/g, "\\'")}')" style="padding:2px 6px;font-size:10px;">Edit</button>
-            ${canDelete ? `<button class="refresh-btn" onclick="deleteProvider('${String(p.id).replace(/'/g, "\\'")}')" style="padding:2px 6px;font-size:10px;color:var(--red)">Delete</button>` : ''}
+            <button class="refresh-btn prov-status-btn" title="${escHtml(toggleLabel + (p.last_error ? ' — ' + p.last_error : ''))}"
+              ${envLocked ? 'disabled' : ''}
+              onclick="toggleProvider('${String(p.id).replace(/'/g, "\\'")}', ${on ? 0 : 1})"
+              style="padding:2px 8px;font-size:10px;border-radius:0;background:${on ? 'var(--green)' : 'var(--red)'};border-color:${on ? 'var(--green)' : 'var(--red)'};color:#fff;${envLocked ? 'opacity:.55;cursor:not-allowed;' : ''}">${on ? 'On' : 'Off'}</button>
+            <button class="refresh-btn" onclick="openProviderModal('${String(p.id).replace(/'/g, "\\'")}')" style="padding:2px 8px;font-size:10px;border-radius:0;">Edit</button>
+            ${canDelete ? `<button class="refresh-btn" onclick="deleteProvider('${String(p.id).replace(/'/g, "\\'")}')" style="padding:2px 8px;font-size:10px;border-radius:0;color:var(--red)">Delete</button>` : ''}
           </td>
         </tr>`;
       }).join('');
 
       // Model distribution chart
       document.getElementById('providerChart').innerHTML = providers.map(p => {
-        const count = Array.isArray(p.models) ? p.models.length : (Number(p.models) || 0);
-        const pct = allModels.length ? (count / allModels.length * 100).toFixed(1) : 0;
+        const count = dbCounts[p.id] || 0;
+        const pct = dbModels.length ? (count / dbModels.length * 100).toFixed(1) : 0;
         return `<div style="background:var(--bg3);border-radius:var(--radius);padding:12px;text-align:center">
           <div style="font-size:24px;font-weight:700;color:var(--blue)">${count}</div>
           <div style="font-size:11px;color:var(--text2)">${p.displayName || p.name || p.id}</div>
@@ -2053,6 +2711,30 @@
           <div style="font-size:10px;color:var(--text2);margin-top:4px">${pct}% of total</div>
         </div>`;
       }).join('');
+
+      // CDN table: sortable, paged, responsive; custom filters read the row
+      // dataset so provider search/type/status stay truthful.
+      if (!window.__zcProviderFilter && hasDataTables()) {
+        window.__zcProviderFilter = true;
+        jQuery.fn.dataTable.ext.search.push(function (settings, data, index) {
+          if (!settings.nTable || settings.nTable.id !== 'providerGrid') return true;
+          const row = settings.aoData && settings.aoData[index];
+          const ds = (row && row.nTr && row.nTr.dataset) || {};
+          const q = (document.getElementById('providerSearch')?.value || '').toLowerCase().trim();
+          const type = (document.getElementById('providerTypeFilter')?.value || '').trim();
+          const status = (document.getElementById('providerStatusFilter')?.value || '').trim();
+          if (q && !String(ds.search || '').includes(q)) return false;
+          if (type && ds.type !== type) return false;
+          if (status && (status === 'on' ? ds.enabled !== '1' : ds.enabled !== '0')) return false;
+          return true;
+        });
+      }
+      window.providerTableApi = initCdTable('#providerGrid', { order: [[5, 'asc']] });
+    }
+
+    function filterProviders() {
+      if (window.providerTableApi) window.providerTableApi.draw();
+      else if (providerDataCache) loadProviders();
     }
 
     // ── Result toast: visible feedback instead of a silent reload ──────
@@ -2073,35 +2755,45 @@
       const buttons = ['modelSyncBtn', 'providerSyncBtn']
         .map(id => document.getElementById(id))
         .filter(Boolean);
-      const label = buttons[0] ? buttons[0].textContent : '';
-      buttons.forEach(b => { b.disabled = true; b.textContent = '⟳ Syncing…'; });
+      const label = buttons[0] ? buttons[0].innerHTML : '';
+      buttons.forEach(b => { b.disabled = true; b.innerHTML = '<i class="bi bi-arrow-repeat"></i> Syncing…'; });
       try {
+        // One pass: every active provider's live /models list → in-memory
+        // catalog → SQLite. Env vars configure connectors, they never seed
+        // model rows.
         const r = await apiFetch('/api/normalize', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ mode: 'full' })
         });
         if (r.error) {
-          showToast('Sync failed: ' + r.error, 'err');
+          toastErr('Sync failed: ' + r.error);
           return;
         }
         const results = r.results || {};
-        const ok = Object.keys(results).filter(k => results[k].ok);
-        const failed = Object.keys(results).filter(k => !results[k].ok);
+        const entries = Object.entries(results);
+        const ok = entries.filter(([, v]) => v && v.ok).map(([k]) => k);
+        const failed = entries.filter(([, v]) => !v || !v.ok).map(([k]) => k);
         const skipped = failed.filter(k => results[k].skipped);
         const broken = failed.filter(k => !results[k].skipped);
-        const stored = r.db && r.db.models != null ? r.db.models : (r.db && r.db.count) || null;
-        let msg = 'Sync done — ' + ok.length + ' provider(s) live';
-        if (broken.length) msg += ', ' + broken.length + ' failed (' + broken.join(', ') + ')';
+        const added = entries.reduce((n, [, v]) => n + ((v && v.added) || 0), 0);
+        const removed = entries.reduce((n, [, v]) => n + ((v && v.removed) || 0), 0);
+        const stored = r.db && r.db.synced != null ? r.db.synced : null;
+
+        let msg = (r.success === false || broken.length)
+          ? 'Sync incomplete — ' + broken.length + ' provider(s) unreachable'
+          : 'Sync done — ' + ok.length + ' provider(s) live';
+        if (broken.length) msg += ' (' + broken.join(', ') + ')';
         if (skipped.length) msg += ', ' + skipped.length + ' skipped (inactive/no key)';
+        msg += ' · +' + added + ' / -' + removed + ' model(s)';
         if (stored != null) msg += ' · ' + stored + ' models in DB';
-        showToast(msg, broken.length ? 'err' : 'ok');
+        (r.success === false || broken.length ? toastErr : toastOk)(msg);
         await loadModels();
         await loadProviders();
       } catch (e) {
-        showToast('Sync error: ' + e.message, 'err');
+        toastErr('Sync error: ' + e.message);
       } finally {
-        buttons.forEach(b => { b.disabled = false; b.textContent = label || '⟳ Sync'; });
+        buttons.forEach(b => { b.disabled = false; b.innerHTML = label || '<i class="bi bi-arrow-repeat"></i> Sync'; });
       }
     }
 
@@ -2119,9 +2811,9 @@
       }).filter(Boolean).join(', ');
     }
 
-    // <input type="number"> renders digits in the browser locale, so a bn-BD
-    // client shows "1" as "১" and parseInt() then returns NaN. Keep the raw
-    // value ASCII and normalise anything a user still types in Bengali digits.
+    // <input type="number"> renders digits in the browser locale, so a Bengali
+    // client shows "1" as a Bengali digit and parseInt() then returns NaN.
+    // Keep the raw value ASCII and normalise anything typed in Bengali digits.
     const BN_DIGITS = '০১২৩৪৫৬৭৮৯';
     function asciiDigits(value) {
       return String(value == null ? '' : value).replace(/[০-৯]/g, (d) => String(BN_DIGITS.indexOf(d)));
@@ -2259,10 +2951,10 @@
     }
 
     async function deleteProvider(id) {
-      if (!confirm('Delete provider "' + id + '" and its model rows? Env-defined providers come back on the next env sync.')) return;
+      if (!(await confirmAction('Delete provider "' + id + '" and its model rows? Env-defined providers come back on the next env sync.'))) return;
       const r = await apiFetch('/api/admin/providers/' + encodeURIComponent(id), { method: 'DELETE' });
-      if (r.error) { showToast('Delete failed: ' + r.error, 'err'); return; }
-      showToast('Provider deleted: ' + id, 'ok');
+      if (r.error) { toastErr('Delete failed: ' + r.error); return; }
+      toastOk('Provider deleted: ' + id);
       await loadProviders();
       await loadModels();
     }
@@ -2270,16 +2962,18 @@
     // Toggle provider on/off at RUNTIME — persisted to SQLite settings,
     // enforced by resolveProvider/findNextProvider/AUTO_SYNC (no restart).
     async function toggleProvider(id, enable) {
-      if (!enable && !confirm('Disable provider "' + id + '"? Its models will be skipped (fallback continues on others).')) return;
+      if (!enable && !(await confirmAction('Disable provider "' + id + '"? Its models will be skipped (fallback continues on others).'))) return;
       try {
         const r = await apiFetch('/api/admin/providers', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id, enabled: enable ? 1 : 0 })
         });
-        if (r.error) { alert('Failed: ' + r.error); return; }
+        if (r.error) { toastErr('Provider toggle failed: ' + r.error); return; }
+        toastOk('Provider "' + id + '" ' + (enable ? 'enabled' : 'disabled'));
         await loadProviders();
-      } catch (e) { alert('Error: ' + e.message); }
+        await loadModels();
+      } catch (e) { toastErr('Provider toggle error: ' + e.message); }
     }
 
     // ═══════════════════════════════════════════════
@@ -2384,7 +3078,7 @@
       keys.forEach(k => {
         const s = chatSessions[k];
         const title = s?.title || k.slice(0, 12);
-        const date = s?.updatedAt ? new Date(s.updatedAt).toLocaleDateString() : '';
+        const date = s?.updatedAt ? new Date(s.updatedAt).toLocaleDateString('en-GB') : '';
         const opt = document.createElement('option');
         opt.value = k;
         opt.textContent = '' + title + ' — ' + date;
@@ -2416,14 +3110,15 @@
       container.scrollTop = container.scrollHeight;
     }
 
-    function clearChatHistory() {
-      if (!confirm('Delete all chat history?')) return;
+    async function clearChatHistory() {
+      if (!(await confirmAction('Delete all chat history?'))) return;
       chatSessions = {};
       localStorage.removeItem(CHAT_STORAGE_KEY);
       currentChatSessionId = 'session_' + Date.now();
       document.getElementById('chatMessages').innerHTML =
         '<div class="chat-msg agent"><div class="msg-sender">Mission Barisal</div>History cleared. New conversation started.<div class="msg-time">just now</div></div>';
       refreshChatSessionList();
+      toastOk('Chat history cleared');
     }
 
     function onChatAgentChange() {
@@ -2641,12 +3336,12 @@
         body: JSON.stringify({ sessionVerifyUrl: newUrl })
       }).then(r => r.json()).then(res => {
         if (res.success) {
-          alert('sessionVerifyUrl updated to: ' + newUrl);
+          toastOk('sessionVerifyUrl updated to: ' + newUrl);
           loadConfig();
         } else {
-          alert('Failed: ' + JSON.stringify(res));
+          toastErr('Failed: ' + JSON.stringify(res));
         }
-      }).catch(e => alert('Error: ' + e.message));
+      }).catch(e => toastErr('Error: ' + e.message));
     }
 
     // Save logLevel + allowedOrigins + antiDoteEnabled → settings KV (SQLite)
@@ -2664,12 +3359,12 @@
         })
       }).then(r => r.json()).then(res => {
         if (res.success) {
-          alert('Config saved to SQLite — survives restart!');
+          toastOk('Config saved to SQLite — survives restart');
           loadConfig();
         } else {
-          alert('Failed: ' + JSON.stringify(res));
+          toastErr('Failed: ' + JSON.stringify(res));
         }
-      }).catch(e => alert('Error: ' + e.message));
+      }).catch(e => toastErr('Error: ' + e.message));
     }
 
     // ═══════════════════════════════════════════════
@@ -2908,10 +3603,501 @@
         headers: adminHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ tool, enabled: !!enable })
       }).then(r => r.json()).then(res => {
-        if (res.ok) loadMcpTools();
-        else if (res.error && /Unauthorized|ADMIN_TOKEN/i.test(res.error)) alert('' + handleUnauthorized());
-        else alert('' + JSON.stringify(res));
-      }).catch(e => alert('' + e.message));
+        if (res.ok) {
+          toastOk('Tool "' + tool + '" ' + (enable ? 'enabled' : 'disabled'));
+          loadMcpTools();
+        } else if (res.error && /Unauthorized|ADMIN_TOKEN/i.test(res.error)) {
+          toastErr('' + handleUnauthorized());
+        } else {
+          toastErr('' + JSON.stringify(res));
+        }
+      }).catch(e => toastErr('' + e.message));
+    }
+
+    // ═══════════════════════════════════════════════
+    //  MCP SERVER REGISTRY (list / toggle / add)
+    // ═══════════════════════════════════════════════
+    let mcpServerCache = [];
+    let mcpTestPassed = false;
+
+    async function loadMcpServers() {
+      const data = await apiFetch('/api/admin/mcp-servers');
+      if (!data || data.error) {
+        document.getElementById('mcpServerTableBody').innerHTML =
+          '<tr><td colspan="7" style="color:var(--red)">Failed: ' + ((data && data.error) || 'no response') + '</td></tr>';
+        return;
+      }
+      mcpServerCache = data.servers || [];
+      renderMcpServers(mcpServerCache);
+    }
+
+    function renderMcpServers(list) {
+      const body = document.getElementById('mcpServerTableBody');
+      body.innerHTML = list.length
+        ? list.map(s => {
+            const on = s.enabled !== false;
+            const statusColor = /connect/i.test(s.status || '') ? 'tag-green' : (/error|unauth/i.test(s.status || '') ? 'tag-red' : 'tag-orange');
+            return `<tr data-name="${String(s.name).replace(/"/g, '&quot;')}" data-search="${String([s.name, s.url, s.transport, s.status].join(' ')).toLowerCase()}" style="${on ? '' : 'opacity:.55'}">
+              <td><strong>${s.name}</strong>${s.local ? ' <span class="tag tag-purple">local</span>' : ''}</td>
+              <td><span class="tag tag-blue">${s.transport || 'http'}</span></td>
+              <td style="font-size:11px;font-family:monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${String(s.url || '').replace(/"/g, '&quot;')}">${s.url || '—'}</td>
+              <td>${s.tools || 0}</td>
+              <td>${s.token === 'stored' ? '<span class="tag tag-green">stored</span>' : '<span class="tag tag-orange">none</span>'}</td>
+              <td><span class="tag ${statusColor}">${s.status || 'unknown'}</span>${s.error ? '<div style="font-size:10px;color:var(--red)">' + String(s.error).slice(0, 48) + '</div>' : ''}</td>
+              <td style="white-space:nowrap">
+                <button class="mcp-toggle ${on ? 'on' : 'off'}" onclick="toggleMcpServer('${String(s.name).replace(/'/g, "\\'")}', ${on ? 0 : 1})">${on ? 'On' : 'Off'}</button>
+                <button class="db-btn" onclick="deleteMcpServer('${String(s.name).replace(/'/g, "\\'")}')" style="color:var(--red)">Delete</button>
+              </td>
+            </tr>`;
+          }).join('')
+        : '<tr><td colspan="7" style="text-align:center;color:var(--text2)">No MCP servers registered</td></tr>';
+      initCdTable('#mcpServerTable', { order: [[0, 'asc']] });
+    }
+
+    function filterMcpServers() {
+      const q = (document.getElementById('mcpSearch')?.value || '').toLowerCase().trim();
+      const list = q
+        ? mcpServerCache.filter(s => String([s.name, s.url, s.transport, s.status].join(' ')).toLowerCase().includes(q))
+        : mcpServerCache;
+      renderMcpServers(list);
+    }
+
+    async function toggleMcpServer(name, enabled) {
+      try {
+        const r = await apiFetch('/api/admin/mcp-servers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'toggle', name, enabled: !!enabled })
+        });
+        if (r.error) { toastErr('MCP toggle failed: ' + r.error); return; }
+        if (r.restartRequired) toastOk(r.message || 'Saved. Restart the gateway to apply.');
+        else toastOk('MCP "' + name + '" ' + (enabled ? 'enabled' : 'disabled') + (r.tools != null ? ' · ' + r.tools + ' tools' : ''));
+        await loadMcpServers();
+      } catch (e) { toastErr('MCP toggle error: ' + e.message); }
+    }
+
+    async function deleteMcpServer(name) {
+      if (!(await confirmAction('Remove MCP server "' + name + '"?'))) return;
+      try {
+        const r = await apiFetch('/api/admin/mcp-servers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', name })
+        });
+        if (r.error) { toastErr('MCP delete failed: ' + r.error); return; }
+        toastOk('MCP removed: ' + name);
+        await loadMcpServers();
+      } catch (e) { toastErr('MCP delete error: ' + e.message); }
+    }
+
+    async function syncMcpServers() {
+      try {
+        const r = await apiFetch('/api/admin/mcp-servers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'sync' })
+        });
+        if (r.error) { toastErr('MCP sync failed: ' + r.error); return; }
+        toastOk('MCP sync done — ' + ((r.sync && r.sync.synced) || 0) + ' server(s) re-dialled');
+        await loadMcpServers();
+      } catch (e) { toastErr('MCP sync error: ' + e.message); }
+    }
+
+    function openAddMcpModal() {
+      document.getElementById('addMcpModal')?.remove();
+      mcpTestPassed = false;
+      const overlay = document.createElement('div');
+      overlay.className = 'modal-overlay';
+      overlay.id = 'addMcpModal';
+      overlay.innerHTML = `
+        <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="addMcpTitle">
+          <h3 id="addMcpTitle"><i class="bi bi-plug"></i> Add MCP server</h3>
+          <label for="amName">Name (optional)</label>
+          <input id="amName" placeholder="facebook-ads" autocomplete="off">
+          <label for="amTransport">Transport</label>
+          <select id="amTransport">
+            <option value="http">HTTP</option>
+            <option value="https">HTTPS</option>
+            <option value="sse">SSE (event stream)</option>
+          </select>
+          <label for="amUrl">URL (MCP endpoint)</label>
+          <input id="amUrl" placeholder="https://example.com/mcp" autocomplete="off" spellcheck="false">
+          <label for="amToken">Token (sent in the auth header; required for Facebook Ads and most hosted MCPs)</label>
+          <input id="amToken" type="password" autocomplete="new-password" placeholder="leave empty when the server needs no token">
+          <div id="amTestResult" style="font-size:12px;margin-top:10px;color:var(--text2)"></div>
+          <div class="modal-actions">
+            <button class="db-btn" onclick="document.getElementById('addMcpModal').remove()">Cancel</button>
+            <button class="db-btn" id="amTestBtn" onclick="testMcpServer()"><i class="bi bi-bezier2"></i> Test</button>
+            <button class="refresh-btn" id="amSaveBtn" onclick="saveMcpServer()" disabled><i class="bi bi-check2"></i> Save</button>
+          </div>
+        </div>`;
+      document.body.appendChild(overlay);
+      overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
+    }
+
+    async function testMcpServer() {
+      const url = document.getElementById('amUrl').value.trim();
+      const transport = document.getElementById('amTransport').value;
+      const token = document.getElementById('amToken').value.trim();
+      const out = document.getElementById('amTestResult');
+      const btn = document.getElementById('amTestBtn');
+      const save = document.getElementById('amSaveBtn');
+      if (!/^https?:\/\//i.test(url)) {
+        mcpTestPassed = false;
+        save.disabled = true;
+        out.innerHTML = '<span style="color:var(--red)">URL must start with http:// or https://</span>';
+        return;
+      }
+      btn.disabled = true;
+      out.innerHTML = '<span style="color:var(--text2)">Testing ' + url + ' ...</span>';
+      try {
+        const r = await apiFetch('/api/admin/mcp-servers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'test', url, token, transport })
+        });
+        if (r.error) {
+          mcpTestPassed = false;
+          save.disabled = true;
+          out.innerHTML = '<span style="color:var(--red)">Test failed: ' + r.error + '</span>';
+          toastErr('MCP test failed: ' + r.error);
+          return;
+        }
+        mcpTestPassed = true;
+        save.disabled = false;
+        const names = (r.tools || []).slice(0, 6).map(t => t.name).join(', ');
+        out.innerHTML = '<span style="color:var(--green)">Valid — ' + r.count + ' tool(s) found' + (names ? ': ' + names : '') + '</span>';
+        toastOk('MCP test passed — ' + r.count + ' tool(s). Save is now available.');
+      } catch (e) {
+        mcpTestPassed = false;
+        save.disabled = true;
+        out.innerHTML = '<span style="color:var(--red)">Test error: ' + e.message + '</span>';
+        toastErr('MCP test error: ' + e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveMcpServer() {
+      if (!mcpTestPassed) { toastErr('Run Test first — Save appears only after a valid handshake.'); return; }
+      const body = {
+        action: 'save',
+        name: document.getElementById('amName').value.trim(),
+        transport: document.getElementById('amTransport').value,
+        url: document.getElementById('amUrl').value.trim(),
+        token: document.getElementById('amToken').value.trim()
+      };
+      const btn = document.getElementById('amSaveBtn');
+      btn.disabled = true;
+      try {
+        const r = await apiFetch('/api/admin/mcp-servers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        if (r.error || r.ok === false) {
+          toastErr('MCP save failed: ' + (r.error || 'connection failed'));
+          btn.disabled = false;
+          return;
+        }
+        document.getElementById('addMcpModal').remove();
+        toastOk('MCP saved: ' + (r.server ? r.server.name : body.url) + ' · ' + (r.toolCount || 0) + ' tools');
+        await loadMcpServers();
+      } catch (e) {
+        toastErr('MCP save error: ' + e.message);
+        btn.disabled = false;
+      }
+    }
+
+    // ═══════════════════════════════════════════════
+    //  METRICS PAGE
+    // ═══════════════════════════════════════════════
+    let metricChart = null;
+
+    async function loadMetrics() {
+      const range = document.getElementById('metricRange')?.value || '24h';
+      const data = await apiFetch('/api/admin/metrics?range=' + encodeURIComponent(range));
+      if (!data || data.error) {
+        toastErr('Metrics failed: ' + ((data && data.error) || 'no response'));
+        return;
+      }
+      const totals = data.totals || {};
+      document.getElementById('metricTotalReq').textContent = totals.requests || 0;
+      document.getElementById('metricOk').textContent = totals.ok || 0;
+      document.getElementById('metricFail').textContent = totals.failed || 0;
+      document.getElementById('metricUnauth').textContent = totals.unauthorized || 0;
+      document.getElementById('metricUpdated').textContent =
+        'range ' + data.range + ' · updated ' + fmtTime(Date.now()) + (totals.avg_ms ? ' · avg ' + totals.avg_ms + ' ms' : '');
+
+      const models = data.models || [];
+      document.getElementById('metricModelTable').innerHTML = models.length
+        ? models.map(m => `<tr>
+            <td><code>${m.model || '—'}</code></td>
+            <td>${m.provider || '—'}</td>
+            <td><strong>${m.requests || 0}</strong></td>
+            <td class="metric-good">${m.ok || 0}</td>
+            <td class="metric-bad">${m.failed || 0}</td>
+            <td class="metric-warn">${m.unauthorized || 0}</td>
+            <td>${m.avg_ms == null ? '—' : m.avg_ms}</td>
+            <td>${m.max_ms == null ? '—' : m.max_ms}</td>
+            <td>${m.tokens || 0}</td>
+            <td>${m.share != null ? m.share + '%' : '—'}</td>
+            <td style="font-size:11px;color:var(--text2)">${m.last_ts ? ago(m.last_ts) : 'never'}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="11" style="text-align:center;color:var(--text2)">No requests in this range yet</td></tr>';
+      initCdTable('#metricModelGrid', { order: [[2, 'desc']] });
+
+      const providers = data.providers || [];
+      document.getElementById('metricProviderTable').innerHTML = providers.length
+        ? providers.map(p => `<tr>
+            <td><strong>${p.provider || '—'}</strong></td>
+            <td><strong>${p.requests || 0}</strong></td>
+            <td class="metric-good">${p.ok || 0}</td>
+            <td class="metric-bad">${p.failed || 0}</td>
+            <td class="metric-warn">${p.unauthorized || 0}</td>
+            <td>${p.avg_ms == null ? '—' : p.avg_ms}</td>
+            <td>${p.tokens || 0}</td>
+            <td>${p.share != null ? p.share + '%' : '—'}</td>
+            <td style="font-size:11px;color:var(--text2)">${p.last_ts ? ago(p.last_ts) : 'never'}</td>
+          </tr>`).join('')
+        : '<tr><td colspan="9" style="text-align:center;color:var(--text2)">No provider usage in this range</td></tr>';
+      initCdTable('#metricProviderGrid', { order: [[1, 'desc']] });
+
+      drawMetricChart(providers);
+    }
+
+    function drawMetricChart(providers) {
+      const canvas = document.getElementById('metricProviderChart');
+      if (!canvas) return;
+      if (typeof window.Chart === 'undefined') {
+        canvas.replaceWith(Object.assign(document.createElement('p'), {
+          textContent: 'Chart.js CDN unavailable — the provider table above still has every number.',
+          style: 'color:var(--text2);font-size:12px'
+        }));
+        return;
+      }
+      const labels = providers.map(p => p.provider || '—');
+      const values = providers.map(p => Number(p.requests) || 0);
+      if (metricChart) metricChart.destroy();
+      metricChart = new Chart(canvas.getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels,
+          datasets: [{
+            label: 'Requests',
+            data: values,
+            backgroundColor: 'rgba(88,166,255,.55)',
+            borderColor: '#58a6ff',
+            borderWidth: 1
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { ticks: { color: '#8b949e' }, grid: { color: 'rgba(48,54,61,.4)' } },
+            y: { beginAtZero: true, ticks: { color: '#8b949e' }, grid: { color: 'rgba(48,54,61,.4)' } }
+          }
+        }
+      });
+    }
+
+    // ═══════════════════════════════════════════════
+    //  DATABASE PAGE (backup / export / import / view)
+    // ═══════════════════════════════════════════════
+    const dbState = { table: '', offset: 0, limit: 50, total: 0 };
+
+    function fmtBytes(n) {
+      const v = Number(n) || 0;
+      if (v < 1024) return v + ' B';
+      if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+      return (v / 1024 / 1024).toFixed(1) + ' MB';
+    }
+
+    async function loadDatabase() {
+      const [info, tables, backups] = await Promise.all([
+        apiFetch('/api/admin/db/info'),
+        apiFetch('/api/admin/db/tables'),
+        apiFetch('/api/admin/db/backups')
+      ]);
+      if (info && !info.error) {
+        document.getElementById('dbSize').textContent = fmtBytes(info.bytes);
+        document.getElementById('dbTableCount').textContent = info.tables || 0;
+        document.getElementById('dbBackupCount').textContent = info.backups || 0;
+        document.getElementById('dbInfoLine').textContent = info.path + ' · ' + fmtBytes(info.bytes) + ' · ' + (info.tables || 0) + ' tables · ' + (info.backups || 0) + ' backups';
+      } else {
+        document.getElementById('dbInfoLine').textContent = 'Database info unavailable: ' + ((info && info.error) || 'no response');
+      }
+
+      const list = (tables && tables.tables) || [];
+      document.getElementById('dbTableList').innerHTML = list.length
+        ? list.map(t => `<tr>
+            <td><code>${t.name}</code></td>
+            <td>${t.rows}</td>
+            <td>${t.columns}</td>
+            <td><button class="db-btn" onclick="dbSelectTable('${String(t.name).replace(/'/g, "\\'")}')">View</button>
+                <button class="db-btn" onclick="exportDb('${String(t.name).replace(/'/g, "\\'")}')">Export</button></td>
+          </tr>`).join('')
+        : '<tr><td colspan="4" style="text-align:center;color:var(--text2)">No tables found</td></tr>';
+      initCdTable('#dbTableGrid', { order: [[0, 'asc']], pageLength: 10 });
+
+      const sel = document.getElementById('dbTableSelect');
+      const current = dbState.table || sel.value;
+      sel.innerHTML = list.map(t => '<option value="' + t.name + '">' + t.name + '</option>').join('');
+      if (current && list.some(t => t.name === current)) sel.value = current;
+      else if (list.length) dbState.table = list[0].name;
+      if (dbState.table) { sel.value = dbState.table; dbLoadRows(); }
+
+      const files = (backups && backups.backups) || [];
+      document.getElementById('dbBackupList').innerHTML = files.length
+        ? files.map(b => `<tr>
+            <td><code>${b.name}</code></td>
+            <td>${fmtBytes(b.bytes)}</td>
+            <td style="font-size:11px;color:var(--text2)">${fmtTime(b.created_at)}</td>
+            <td><button class="db-btn" onclick="downloadDbBackup('${String(b.name).replace(/'/g, "\\'")}')"><i class="bi bi-download"></i> Download</button></td>
+          </tr>`).join('')
+        : '<tr><td colspan="4" style="text-align:center;color:var(--text2)">No backups yet — click Backup now</td></tr>';
+      initCdTable('#dbBackupGrid', { order: [] });
+    }
+
+    function dbSelectTable(name) {
+      dbState.table = name;
+      dbState.offset = 0;
+      const sel = document.getElementById('dbTableSelect');
+      if (sel) sel.value = name;
+      dbLoadRows();
+    }
+
+    function dbViewFirstPage() {
+      const sel = document.getElementById('dbTableSelect');
+      if (sel && sel.value) dbState.table = sel.value;
+      dbState.offset = 0;
+      dbLoadRows();
+    }
+
+    async function dbLoadRows() {
+      if (!dbState.table) return;
+      const q = document.getElementById('dbSearch')?.value || '';
+      const url = '/api/admin/db/table?name=' + encodeURIComponent(dbState.table) +
+        '&limit=' + dbState.limit + '&offset=' + dbState.offset + '&q=' + encodeURIComponent(q);
+      const data = await apiFetch(url);
+      const head = document.querySelector('#dbRowsGrid thead');
+      const body = document.getElementById('dbRows');
+      if (!data || data.error) {
+        head.innerHTML = '<tr><th>—</th></tr>';
+        body.innerHTML = '<tr><td style="color:var(--red)">' + ((data && data.error) || 'failed to read table') + '</td></tr>';
+        return;
+      }
+      const cols = data.columns || [];
+      head.innerHTML = '<tr>' + cols.map(c => '<th>' + c.name + '</th>').join('') + '</tr>';
+      body.innerHTML = (data.rows || []).length
+        ? data.rows.map(row => '<tr>' + cols.map(c => {
+            const v = row[c.name];
+            if (v === null || v === undefined) return '<td style="color:var(--text2)">—</td>';
+            const text = String(v);
+            return '<td title="' + text.replace(/"/g, '&quot;') + '">' + (text.length > 90 ? text.slice(0, 90) + '…' : text) + '</td>';
+          }).join('') + '</tr>').join('')
+        : '<tr><td colspan="' + Math.max(1, cols.length) + '" style="text-align:center;color:var(--text2)">No matching rows</td></tr>';
+      indexCdTable('#dbRowsGrid');
+      dbState.total = data.total || 0;
+      const from = dbState.total ? dbState.offset + 1 : 0;
+      const to = Math.min(dbState.offset + dbState.limit, dbState.total);
+      document.getElementById('dbPageInfo').textContent =
+        data.table + ' · ' + from + '–' + to + ' of ' + dbState.total + (q ? ' (filtered)' : '');
+    }
+
+    function indexCdTable(selector) {
+      if (!hasDataTables()) return;
+      try {
+        if (jQuery.fn.dataTable.isDataTable(selector)) jQuery(selector).DataTable().destroy();
+        jQuery(selector).DataTable({ responsive: false, paging: false, info: false, searching: false, ordering: false, autoWidth: false });
+      } catch (e) { console.warn('DataTables init failed:', selector, e && e.message); }
+    }
+
+    function dbNextPage() {
+      if (dbState.offset + dbState.limit >= dbState.total) return;
+      dbState.offset += dbState.limit;
+      dbLoadRows();
+    }
+
+    function dbPrevPage() {
+      dbState.offset = Math.max(0, dbState.offset - dbState.limit);
+      dbLoadRows();
+    }
+
+    async function createDbBackup() {
+      try {
+        const r = await apiFetch('/api/admin/db/backup', { method: 'POST' });
+        if (!r || r.error) { toastErr('Backup failed: ' + ((r && r.error) || 'no response')); return; }
+        toastOk('Backup created: ' + r.file + ' (' + fmtBytes(r.bytes) + ')');
+        await loadDatabase();
+      } catch (e) { toastErr('Backup error: ' + e.message); }
+    }
+
+    async function exportDb(table) {
+      try {
+        const path = '/api/admin/db/export' + (table ? '?table=' + encodeURIComponent(table) : '');
+        const res = await fetch(API + path, { headers: adminHeaders() });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toastErr('Export failed: ' + (err.error || res.status));
+          return;
+        }
+        const blob = await res.blob();
+        const cd = res.headers.get('content-disposition') || '';
+        const match = /filename="([^"]+)"/.exec(cd);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = match ? match[1] : 'zombiecoder-db-export.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        toastOk('Export downloaded (' + fmtBytes(blob.size) + ')');
+      } catch (e) { toastErr('Export error: ' + e.message); }
+    }
+
+    async function downloadDbBackup(name) {
+      try {
+        const res = await fetch(API + '/api/admin/db/backup?file=' + encodeURIComponent(name), { headers: adminHeaders() });
+        if (!res.ok) { toastErr('Download failed: ' + res.status); return; }
+        const blob = await res.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        toastOk('Backup downloaded: ' + name);
+      } catch (e) { toastErr('Download error: ' + e.message); }
+    }
+
+    async function importDb(input) {
+      const file = input && input.files && input.files[0];
+      if (!file) return;
+      if (!(await confirmAction('Import "' + file.name + '" into the live database? Rows are upserted by primary key.'))) {
+        input.value = '';
+        return;
+      }
+      try {
+        const text = await file.text();
+        const payload = JSON.parse(text);
+        const r = await apiFetch('/api/admin/db/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!r || r.error) { toastErr('Import failed: ' + ((r && r.error) || 'no response')); return; }
+        const tables = Object.keys(r.results || {});
+        toastOk('Import done — ' + (r.inserted || 0) + ' rows into ' + tables.length + ' table(s)' + (r.safetyBackup ? ' · safety backup: ' + r.safetyBackup : ''));
+        await loadDatabase();
+      } catch (e) {
+        toastErr('Import error: ' + e.message);
+      } finally {
+        input.value = '';
+      }
     }
 
     // ═══════════════════════════════════════════════
@@ -2939,7 +4125,7 @@
             <div><strong>Auto-Generate:</strong> ${ssotRes.autoGenerate ? 'Enabled' : 'Disabled'}</div>
             <div><strong>Scan Directory:</strong> <code>${ssotRes.scanDir || '—'}</code></div>
             ${ssot.exists ? `
-              <div><strong>Last Modified:</strong> ${ssot.modified ? new Date(ssot.modified).toLocaleString() : '—'}</div>
+              <div><strong>Last Modified:</strong> ${ssot.modified ? new Date(ssot.modified).toLocaleString('en-GB') : '—'}</div>
               <div><strong>Has Project Name:</strong> ${ssot.hasProjectName ? 'Yes' : 'No'}</div>
               <div><strong>Has Structure:</strong> ${ssot.hasStructure ? 'Yes' : 'No'}</div>
             ` : ''}
@@ -2998,8 +4184,8 @@
       if (newModelSel && agentModelsCache) {
         newModelSel.innerHTML = '<option value="">-- Select Model --</option>';
         agentModelsCache.forEach(m => {
-          const name = m.model || m.name || m.id;
-          newModelSel.innerHTML += `<option value="${name}">${name} (${m.provider || '?'})</option>`;
+          const name = agentModelValue(m);
+          newModelSel.innerHTML += `<option value="${name}">${agentModelLabel(m)} (${m.provider || '?'})</option>`;
         });
       }
 
@@ -3027,7 +4213,7 @@
                 <span class="agent-role-badge" style="background:${color};color:white;padding:2px 8px;border-radius:3px;font-size:11px;">${a.role || 'general'}</span>
                 <span class="agent-id">ID: ${a.id}</span>
                 <span class="agent-priority">Priority: ${a.priority || 'N/A'}</span>
-                <span class="agent-priority">Updated: ${a.updated_at ? new Date(a.updated_at).toLocaleDateString() : '—'}</span>
+                <span class="agent-priority">Updated: ${a.updated_at ? new Date(a.updated_at).toLocaleDateString('en-GB') : '—'}</span>
               </div>
               ${a.expertise ? `<div class="agent-expertise" style="font-size:12px;color:var(--text2);margin:4px 0;">${a.expertise}</div>` : ''}
             </div>
@@ -3079,10 +4265,10 @@
             enabled: agent.enabled ? 1 : 0
           })
         });
-        if (r.error) { alert('Map failed: ' + r.error); return; }
+        if (r.error) { toastErr('Map failed: ' + r.error); return; }
         agent.model = model;
-        alert('' + agentId + ' → ' + model);
-      } catch (e) { alert('Error: ' + e.message); }
+        toastOk(agentId + ' → ' + model);
+      } catch (e) { toastErr('Error: ' + e.message); }
     }
 
     function filterManagerAgents() {
@@ -3123,8 +4309,8 @@
       const expertise = document.getElementById('mgrNewExpertise').value.trim();
       const persona = document.getElementById('mgrNewPersona').value.trim();
 
-      if (!id) { alert('Agent ID is required'); return; }
-      if (!persona) { alert('Persona is required'); return; }
+      if (!id) { toastErr('Agent ID is required'); return; }
+      if (!persona) { toastErr('Persona is required'); return; }
 
       const body = { id, name, role, model, priority, expertise, persona, enabled: 1 };
 
@@ -3136,19 +4322,20 @@
         });
         const result = await response.json();
         if (result.ok) {
+          toastOk('Agent created: ' + id);
           hideNewAgentForm();
           loadAgentManager();
         } else {
-          alert('Failed to create agent: ' + (result.error || 'Unknown error'));
+          toastErr('Failed to create agent: ' + (result.error || 'Unknown error'));
         }
       } catch (e) {
-        alert('Error: ' + e.message);
+        toastErr('Error: ' + e.message);
       }
     }
 
     async function editAgent(agentId) {
       const agent = agentManagerData.find(a => a.id === agentId);
-      if (!agent) { alert('Agent not found'); return; }
+      if (!agent) { toastErr('Agent not found'); return; }
 
       // Build edit form as modal
       const overlay = document.createElement('div');
@@ -3158,9 +4345,9 @@
       let modelOptions = '<option value="">-- Select Model --</option>';
       if (agentModelsCache) {
         agentModelsCache.forEach(m => {
-          const name = m.model || m.name || m.id;
+          const name = agentModelValue(m);
           const selected = name === agent.model ? ' selected' : '';
-          modelOptions += `<option value="${name}"${selected}>${name} (${m.provider || '?'})</option>`;
+          modelOptions += `<option value="${name}"${selected}>${agentModelLabel(m)} (${m.provider || '?'})</option>`;
         });
       }
 
@@ -3231,12 +4418,13 @@
         const result = await response.json();
         if (result.ok) {
           document.getElementById('agentEditModal')?.remove();
+          toastOk('Agent updated');
           loadAgentManager();
         } else {
-          alert('Failed: ' + (result.error || 'Unknown'));
+          toastErr('Failed: ' + (result.error || 'Unknown'));
         }
       } catch (e) {
-        alert('Error: ' + e.message);
+        toastErr('Error: ' + e.message);
       }
     }
 
@@ -3262,15 +4450,19 @@
           body: JSON.stringify(body)
         });
         const result = await response.json();
-        if (result.ok) loadAgentManager();
-        else alert('Failed: ' + (result.error || 'Unknown'));
+        if (result.ok) {
+          toastOk('Agent "' + agentId + '" ' + (newEnabled ? 'enabled' : 'disabled'));
+          loadAgentManager();
+        } else {
+          toastErr('Failed: ' + (result.error || 'Unknown'));
+        }
       } catch (e) {
-        alert('Error: ' + e.message);
+        toastErr('Error: ' + e.message);
       }
     }
 
     async function deleteAgent(agentId) {
-      if (!confirm('Are you sure you want to delete agent "' + agentId + '"? This cannot be undone.')) return;
+      if (!(await confirmAction('Delete agent "' + agentId + '"? This cannot be undone.'))) return;
 
       try {
         const response = await fetch(API + '/api/admin/agents/' + encodeURIComponent(agentId), {
@@ -3278,10 +4470,14 @@
           headers: adminHeaders()
         });
         const result = await response.json();
-        if (result.ok) loadAgentManager();
-        else alert('Failed: ' + (result.error || 'Unknown'));
+        if (result.ok) {
+          toastOk('Agent deleted: ' + agentId);
+          loadAgentManager();
+        } else {
+          toastErr('Failed: ' + (result.error || 'Unknown'));
+        }
       } catch (e) {
-        alert('Error: ' + e.message);
+        toastErr('Error: ' + e.message);
       }
     }
 

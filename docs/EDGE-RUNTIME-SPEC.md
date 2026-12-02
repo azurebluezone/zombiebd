@@ -84,9 +84,9 @@ verification is green.
 | D12 | llama.cpp has two providers: `custom_5` (OpenAI `/v1`, priority 0) and `custom_6` (native `/completion`, priority 1) | One upstream, two wire dialects; priority 0 keeps the plain model id on the OpenAI adapter |
 | D13 | Agent DB rows must store a concrete model, never the `MODELS_DB` sentinel | A sentinel row silently fell through to the default cloud provider |
 | D14 | A provider may declare `TIMEOUT_MS`, `STREAM_TIMEOUT_MS` and `MAX_PROMPT_CHARS` | A local CPU model needed 132 s for a 5.7k-token prefill and answered with a tool call; the cloud-shaped prompt and 60 s timeout were both wrong for it |
-| D15 | A Gemini 3.x functionCall is replayed with its `thoughtSignature` and `id` | The API rejects the tool-result turn with HTTP 400 when the signature is dropped, so the normalizer and adapter must both carry it |
+| D15 | A Gemini 3.x functionCall is replayed with its `thoughtSignature` and `id` | The API rejects the tool-result turn with HTTP 400 when the signature is dropped, so the normalizer carries it and the adapter remembers it by call id when an OpenAI client cannot echo the private field |
 | D16 | Fallback walks the providers that advertise the requested model, in priority order, and never changes the model | Four live models are served by two providers. Re-resolving the model to its single highest-priority provider made `findNextProvider` skip the second one, so `gemini-4-argon` could not move from `gemini` to `opencode` |
-| D17 | Agent → provider bindings are explicit and spread across five provider families; local Ollama uses the OpenAI `/v1` dialect | Native `/api/chat` needs `think:true` before `qwen3:0.6b` emits native tool calls, while `/v1/chat/completions` emits them directly. The matrix, rationale and gate live in `docs/AGENT-PROVIDER-MATRIX.md` |
+| D17 | Agent bindings are data: each enabled row names a catalogue model or a Smart Route group | There is no provider-diversity requirement and no per-agent routing branch. The seed, runtime value and validation gate live in `docs/AGENT-PROVIDER-MATRIX.md` |
 
 ---
 
@@ -316,7 +316,7 @@ Windows: `scripts/install.ps1` exists; it is **NOT_TESTED** on this Linux host.
 - Agent model edits are loaded at boot. Restart the gateway after changing the
   DB directly; the in-memory `AGENTS` array is not live-reloaded. The admin
   route `POST /api/admin/agents` refreshes it immediately.
-- The current 9-agent / 5-provider matrix, its rationale and the
+- The current agent matrix, its data model and the
   `node tests/agent-provider-matrix-check.js` gate live in
   `docs/AGENT-PROVIDER-MATRIX.md`.
 - A provider with `MAX_PROMPT_CHARS` set uses a compact system prompt: persona
@@ -341,7 +341,7 @@ Windows: `scripts/install.ps1` exists; it is **NOT_TESTED** on this Linux host.
 | Origins | allowed `tools/call` / hostile origin | 200 / 401 |
 | MCP | `tools/list` over HTTP and UDS | JSON-RPC result, tool count |
 | DB | fresh temp DB | tables + 9 seeded agents |
-| llama.cpp | direct completion + gateway catalogue + per-agent routing | non-empty content; every agent answers through its own provider/model pair |
+| Agent routing | live catalogue + DB mappings + one streaming tool call | every enabled agent names a live model or Smart Route group; the tool answer contains a nonce that only the tool result reveals |
 | Workdir | live `get_working_dir` + `set_working_dir` in the registry + real completion | existing absolute path outside `/tmp`; HTTP 200, non-empty content |
 | Build | `BUILD_OUT=<scratch> node scripts/build.js` | that directory's `manifest.json` exists; a live `dist/` is refused, not replaced |
 | Full transports | `node tests/all-transports-check.js` | 13 live transport checks |

@@ -39,8 +39,28 @@ ok() { echo "OK   $*"; }
 warn() { echo "WARN $*" >&2; }
 fail() { echo "FAIL $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+# Root helper. When the caller is not root and ZC_SUDO_PASSWORD_FILE is set,
+# read the credential once and prime sudo's timestamp (-v). The actual command
+# then runs through ordinary sudo, so commands that consume stdin (tee,
+# package managers) keep their own stdin. No password is stored in the repo,
+# written to argv, or echoed. Without the variable sudo prompts normally.
 as_root() {
-  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+    return
+  fi
+  if [ -n "${ZC_SUDO_PASSWORD_FILE:-}" ]; then
+    [ -r "$ZC_SUDO_PASSWORD_FILE" ] || fail "ZC_SUDO_PASSWORD_FILE is not readable"
+    local sudo_pw=""
+    IFS= read -r sudo_pw < "$ZC_SUDO_PASSWORD_FILE" || true
+    [ -n "$sudo_pw" ] || fail "ZC_SUDO_PASSWORD_FILE is empty"
+    if ! printf '%s\n' "$sudo_pw" | sudo -S -p '' -v; then
+      unset sudo_pw
+      fail "sudo rejected the credential in ZC_SUDO_PASSWORD_FILE"
+    fi
+    unset sudo_pw
+  fi
+  sudo "$@"
 }
 run_user() {
   if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -75,6 +95,29 @@ find_node_24() {
     fi
   done
   return 1
+}
+
+# The docs and scripts/install-service.sh name $HOME/.local/node-v24/bin/node.
+# A tarball install creates that symlink, but a pre-existing versioned runtime
+# (node-v24.x.y-linux-x64) did not, so the documented path failed with
+# "No such file or directory". Create it once on the install path; --check
+# stays read-only because it never calls this function.
+ensure_node_symlink() {
+  local dir link
+  [ -n "$NODE_BIN" ] || return 0
+  dir="$(cd "$(dirname "$NODE_BIN")/.." && pwd)"
+  link="$HOME/.local/node-v24"
+  [ -d "$dir" ] || return 0
+  if [ -L "$link" ] && [ "$(readlink -f "$link")" = "$dir" ]; then return 0; fi
+  if [ -e "$link" ] && [ ! -L "$link" ]; then
+    warn "$link exists and is not a symlink; leaving it untouched"
+    return 0
+  fi
+  if ln -sfn "$dir" "$link"; then
+    ok "Node symlink: $link -> $dir"
+  else
+    warn "could not create $link"
+  fi
 }
 
 install_node() {
@@ -173,9 +216,77 @@ ollama_alias() {
   ok "Ollama reachable: $model"
 }
 
+caddy_unit_exists() {
+  systemctl cat caddy >/dev/null 2>&1
+}
+
+# A `caddy` binary on PATH is not enough: this installer starts and reloads a
+# systemd unit. A manually downloaded ~/.local/bin/caddy has no unit, so
+# `systemctl enable --now caddy` fails with "Unit caddy.service could not be
+# found". Write a unit for that binary instead of pretending Caddy is ready.
+write_caddy_unit() {
+  local src
+  src="$(command -v caddy 2>/dev/null || true)"
+  [ -n "$src" ] || return 1
+  step "Writing caddy.service for the existing Caddy binary"
+  if [ "$src" != "/usr/local/bin/caddy" ]; then
+    as_root install -m 755 "$src" /usr/local/bin/caddy || return 1
+  fi
+  if ! id -u caddy >/dev/null 2>&1; then
+    as_root useradd --system --home-dir /var/lib/caddy --create-home \
+      --shell /usr/sbin/nologin caddy 2>/dev/null \
+      || as_root useradd --system --home-dir /var/lib/caddy --create-home caddy 2>/dev/null \
+      || true
+  fi
+  as_root mkdir -p /var/lib/caddy || return 1
+  local unit_user=""
+  if id -u caddy >/dev/null 2>&1; then
+    as_root chown -R caddy:caddy /var/lib/caddy || true
+    unit_user="User=caddy
+Group=caddy"
+  fi
+  as_root tee /etc/systemd/system/caddy.service >/dev/null <<EOF || return 1
+[Unit]
+Description=Caddy edge proxy
+Documentation=https://caddyserver.com/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+$unit_user
+Environment=HOME=/var/lib/caddy
+ExecStart=/usr/local/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+TimeoutStartSec=0
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  as_root systemctl daemon-reload || return 1
+  ok "Caddy systemd unit written (binary: /usr/local/bin/caddy)"
+}
+
 install_caddy() {
-  if have caddy; then ok "Caddy present: $(caddy version 2>/dev/null | head -1)"; return; fi
-  if [ "$SKIP_CADDY" = 1 ]; then warn "Caddy missing and --skip-caddy was used"; return; fi
+  if have caddy && caddy_unit_exists; then
+    ok "Caddy present: $(caddy version 2>/dev/null | head -1)"
+    return
+  fi
+  if [ "$SKIP_CADDY" = 1 ]; then
+    warn "Caddy missing or caddy.service absent and --skip-caddy was used"
+    return
+  fi
+  if have caddy; then
+    warn "Caddy binary found but caddy.service is missing; writing a unit"
+    write_caddy_unit || fail "cannot write caddy.service"
+    ok "Caddy present: $(caddy version 2>/dev/null | head -1)"
+    return
+  fi
   if ! have apt-get; then warn "Caddy missing; install it manually, then re-run"; return; fi
   step "Installing Caddy from the official apt repository"
   as_root apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gpg \
@@ -216,8 +327,14 @@ configure_caddy() {
     as_root install -m 644 "$rendered" /etc/caddy/Caddyfile || fail "Caddyfile install failed"
     ok "/etc/caddy/Caddyfile updated"
   fi
-  as_root systemctl enable --now caddy >/dev/null 2>&1 || fail "cannot start caddy"
-  as_root systemctl reload caddy >/dev/null 2>&1 || as_root systemctl restart caddy >/dev/null 2>&1 || fail "cannot reload caddy"
+  if ! as_root systemctl enable --now caddy >/dev/null 2>&1; then
+    as_root systemctl status caddy --no-pager -l >&2 2>/dev/null || true
+    as_root journalctl -u caddy --no-pager -n 20 >&2 2>/dev/null || true
+    fail "cannot start caddy"
+  fi
+  as_root systemctl reload caddy >/dev/null 2>&1 \
+    || as_root systemctl restart caddy >/dev/null 2>&1 \
+    || fail "cannot reload caddy"
   ok "Caddy active"
 }
 
@@ -358,6 +475,7 @@ if ! find_node_24; then
   step "Installing Node.js 24 (official tarball, checksum verified)"
   install_node
 fi
+ensure_node_symlink
 export PATH="$(dirname "$NODE_BIN"):$PATH"
 ok "Node $("$NODE_BIN" -v) at $NODE_BIN"
 

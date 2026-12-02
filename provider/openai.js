@@ -128,10 +128,38 @@ async function chatStream(cfg, params, onDelta) {
   let finish = null;
   const calls = [];
   let sawPayload = false;
-  // HTTP 200 + an error FRAME (OpenCode FreeUsageLimitError, quota notices,
-  // {"type":"error"} events) — without this the failure is swallowed as
-  // "empty content" and the rate-limit cooldown never fires.
+  // HTTP 200 + an error FRAME (quota notices, {"type":"error"} events) —
+  // without this the failure is swallowed as "empty content" and the
+  // rate-limit cooldown never fires.
   let streamErr = null;
+
+  // Accumulate from the NORMALIZED chunk, never the raw frame: the normalizer
+  // already coerced object arguments to the OpenAI JSON string and holds
+  // fragmented call arguments until they are complete. Reading the raw frame
+  // here is what produced "[object Object]" arguments for providers that send
+  // args as an object, and dropped calls from a foreign envelope.
+  const absorb = function (chunk) {
+    const choice = (chunk && chunk.choices && chunk.choices[0]) || {};
+    const delta = choice.delta || {};
+    if (delta.content) content += delta.content;
+    if (delta.reasoning_content) reasoning += delta.reasoning_content;
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const i = typeof tc.index === "number" ? tc.index : calls.length;
+        calls[i] = {
+          index: i,
+          id: tc.id || (calls[i] && calls[i].id) || "call_" + i,
+          type: "function",
+          name: (tc.function && tc.function.name) || (calls[i] && calls[i].name) || "",
+          arguments:
+            (tc.function && tc.function.arguments) ||
+            (calls[i] && calls[i].arguments) ||
+            "",
+        };
+      }
+    }
+    if (choice.finish_reason) finish = choice.finish_reason;
+  };
 
   const res = await transport.stream(
     { baseUrl: cfg.baseUrl, key: cfg.key, headers: authHeaders(cfg),
@@ -146,34 +174,15 @@ async function chatStream(cfg, params, onDelta) {
           frame.message || JSON.stringify(frame);
         streamErr = {
           message: String(msg),
-          rate_limited: /rate.?limit|quota|too many requests|429|FreeUsageLimit|usage limit/i.test(String(msg)),
+          rate_limited: /rate.?limit|quota|too many requests|429|usage limit/i.test(String(msg)),
         };
         return;
       }
       const chunk = norm.normalize(frame);
       if (chunk) {
         sawPayload = true;
+        absorb(chunk);
         if (typeof onDelta === "function") onDelta(chunk);
-      }
-      // Accumulate for the caller's fallback decisions.
-      const c = (frame.choices && frame.choices[0]) || {};
-      if (c.delta) {
-        if (c.delta.content) content += c.delta.content;
-        // Providers disagree on the reasoning field name; keep one channel.
-        if (c.delta.reasoning_content) reasoning += c.delta.reasoning_content;
-        else if (c.delta.reasoning) reasoning += c.delta.reasoning;
-        if (Array.isArray(c.delta.tool_calls)) {
-          for (const tc of c.delta.tool_calls) {
-            const i = typeof tc.index === "number" ? tc.index : calls.length;
-            if (!calls[i]) calls[i] = { index: i, id: tc.id, name: "", arguments: "" };
-            if (tc.id) calls[i].id = tc.id;
-            if (tc.function) {
-              if (tc.function.name) calls[i].name = tc.function.name;
-              if (tc.function.arguments) calls[i].arguments += tc.function.arguments;
-            }
-          }
-        }
-        if (c.finish_reason) finish = c.finish_reason;
       }
       if (frame.usage) sawPayload = true;
     },
@@ -191,9 +200,9 @@ async function chatStream(cfg, params, onDelta) {
   }
 
   const tail = norm.flush();
-  if (tail && !sawPayload && typeof onDelta === "function") onDelta(tail);
-  if (tail && tail.choices && tail.choices[0] && tail.choices[0].finish_reason) {
-    finish = finish || tail.choices[0].finish_reason;
+  if (tail) {
+    absorb(tail);
+    if (typeof onDelta === "function") onDelta(tail);
   }
 
   if (streamErr) {

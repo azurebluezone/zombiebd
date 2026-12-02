@@ -51,9 +51,8 @@ function usableChrome() {
 const chrome = usableChrome();
 if (chrome) process.env.CHROME_BIN = chrome;
 const { CDPipe } = require(path.join(ROOT, "cdp-pipe.js"));
-const OPENCODE =
-  process.env.OPENCODE_CLI ||
-  path.join(process.env.HOME || "", ".local", "node", "bin", "opencode");
+const { resolveOpencodeCli } = require("../lib/opencode-cli");
+const OPENCODE = process.env.OPENCODE_CLI || resolveOpencodeCli();
 const MARKER = "CLIENT_E2E_BROWSER_OK";
 const ATTACH_TEXT = "CLIENT_E2E_ATTACHMENT_BYTES\n";
 const EDITOR_MARKER = "CLIENT_E2E_EDITOR_OK";

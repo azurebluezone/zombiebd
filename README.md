@@ -84,7 +84,12 @@ bash scripts/install.sh --yes        # non-interactive
 bash scripts/install.sh --skip-kde   # headless server
 bash scripts/install.sh --skip-caddy # app only
 bash scripts/install.sh --no-start   # configure and build, do not start
+ZC_SUDO_PASSWORD_FILE=/secure/sudo.pw bash scripts/install.sh --yes  # non-interactive sudo
 ```
+
+`ZC_SUDO_PASSWORD_FILE` is optional and read once to prime sudo; it is never
+written into the repo, `.env`, or a process argument. Omit it for the normal
+interactive prompt. Keep the file mode `0600`.
 
 Manual path, if you already manage the services yourself:
 
@@ -155,19 +160,20 @@ Agent definitions live in `agent/*.js`; each file carries its persona inline.
 The SQLite `agents` table is the runtime source of truth. The file `model`
 default is used only when a DB row has no concrete model.
 
-| ID | Role | Provider | Model |
-|----|------|----------|-------|
-| `security-hero` | security | `llama-uds` | `qwen3-1.7b-abliterated` |
-| `perf-wizard` | performance | `ollama` | `qwen3:0.6b` |
-| `doc-king` | documentation | `ollama_cloud` | `gpt-oss:20b` |
-| `qa-tyrant` | quality | `groq` | `openai/gpt-oss-20b` |
-| `team-heart` | general | `ollama_cloud` | `gpt-oss:20b` |
-| `customer-experience-specialist` | customer-experience | `gemini` | `gemini-2.5-flash` |
-| `ecommerce-operations-analyst` | ecommerce-operations | `ollama_cloud` | `gpt-oss:120b` |
-| `bug-hunter` | debugging | `groq` | `openai/gpt-oss-120b` |
-| `code-guru` | architecture | `ollama_cloud` | `gpt-oss:120b` |
+| ID | Role | Seed model |
+|----|------|------------|
+| `security-hero` | security | `auto` |
+| `perf-wizard` | performance | `auto` |
+| `doc-king` | documentation | `auto` |
+| `qa-tyrant` | quality | `auto` |
+| `team-heart` | general | `auto` |
+| `customer-experience-specialist` | customer-experience | `auto` |
+| `ecommerce-operations-analyst` | ecommerce-operations | `auto` |
+| `bug-hunter` | debugging | `auto` |
+| `code-guru` | architecture | `auto` |
 
-The full rationale, provider coverage and tool-call acceptance test live in
+A model name is a routing target, not a provider identity. The runtime binding,
+the group-mapping rule and the tool-call acceptance test live in
 [`docs/AGENT-PROVIDER-MATRIX.md`](docs/AGENT-PROVIDER-MATRIX.md). The runtime
 source of truth stays the SQLite `agents` table:
 
@@ -248,17 +254,20 @@ provider choice into source code.
 
 | Provider | Config | Notes |
 |----------|--------|-------|
-| `opencode` | `OPENCODE_*` | Cloud. Rate-limited with HTTP 429 on this host on 2026-11-06. |
+| `opencode` | `OPENCODE_*` | Free-tier models can return upstream 429; the router falls back, and there is no paid bypass. |
 | `groq` | `GROQ_*` | Requires a valid key. |
-| `gemini` | `GEMINI_*` | Requires a valid key. |
-| `ollama` | `OLLAMA_*` | Local, default `localhost:11434`. |
+| `gemini` | `GEMINI_*` | Requires a valid key; a free-tier daily quota is a provider result, not a gateway bug. |
+| `ollama` | `OLLAMA_*` | Local endpoint, default `localhost:11434`. |
+| `bridge` | `BRIDGE_*` | Local OpenAI-compatible bridge; same adapter contract. |
+| `llamacpp` | `LLAMA_CPP_BASE` / `LLAMA_CPP_URL` | Native `llama.cpp` adapter; not a custom provider. |
 | `custom_<N>` | `CUSTOM_PROVIDER_<N>_*` | Any positive integer, no cap. Always the OpenAI-compatible `/v1` adapter. |
 | DB rows | admin panel or curl | Any id, type and endpoint; `custom_N` ids are restricted to `openai`. |
 
 `custom_<N>` providers are OpenAI-compatible by contract: a native dialect is
 rejected for a `custom_N` id. Native llama.cpp (`/completion`, no `/v1`) is a
 DB row with type `llamacpp`, created in the admin panel — not a custom
-provider. No provider URL is hardcoded in source.
+provider. Endpoints come from the environment or the DB; the documented
+`localhost` values are defaults, not provider privileges.
 
 The URL pair `LLAMA_CPP_BASE` / `LLAMA_CPP_URL=${LLAMA_CPP_BASE}/v1` is an
 optional anchor for your own custom-provider URL lines.
@@ -277,12 +286,6 @@ without it needed 132 s for prefill alone and then emitted a tool call instead
 of text. Client-supplied tools still pass through; only the automatic
 injection of all 101 schemas is skipped. Set the budget to `0` to disable it.
 
-The router's `fallbackModel` behavior is deliberately conservative: when an
-agent row still contains the legacy `MODELS_DB` sentinel, `api.js` resolves the
-agent file's concrete fallback instead of forwarding the sentinel to a cloud
-provider. Database edits are loaded into memory at boot; restart the gateway
-after changing agent models.
-
 ### Model choice is a preference, not a provider lock
 
 Model names come from the live catalog, so removing a provider, letting a key
@@ -295,8 +298,9 @@ expire, or stopping a local server degrades service instead of breaking it:
 | streaming proxy | requested model, then the next provider that serves it |
 
 `lib/model-choice.js` holds the shared rule (`chooseUsableModel`). The live
-candidate list is ordered by provider priority, and at equal priority cloud
-before local, so a stopped local server never shadows a working cloud provider.
+candidate list is ordered only by provider priority and health; no provider
+category is privileged, so a stopped or rate-limited endpoint cannot shadow a
+working one by virtue of being "local" or "cloud".
 
 A 200 response whose body no normalizer dialect recognises is a provider
 failure: it is marked, the next provider is tried, and when none is left the

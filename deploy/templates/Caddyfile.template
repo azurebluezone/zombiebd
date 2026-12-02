@@ -11,6 +11,7 @@
 {
 	http_port {{HTTP_PORT}}
 	https_port {{HTTPS_PORT}}
+{{AUTO_HTTPS}}
 {{ACME_GLOBAL}}
 }
 
@@ -29,4 +30,5 @@ https://{{MAIN_HOST}} {
 		}
 	}
 }
-{{TOOL_SITES}}
+
+{{LOCAL_SITE}}{{TOOL_SITES}}

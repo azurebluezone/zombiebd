@@ -19,8 +19,8 @@
  *   7. Live gateway: /mcp tools/list includes tool_search; tools/call for
  *      tool_search returns the get_working_dir schema; tools/call for
  *      get_working_dir answers with a real path.
- *   8. Live edge: https://127.0.0.1/admin and /api/admin answer 404 while
- *      /health answers 200.
+ *   8. Live edge: https://localhost/admin and /api/admin answer 404 while
+ *      /health answers 200, with normal certificate verification.
  *
  * Run: node tests/hardening-check.js
  */
@@ -33,6 +33,7 @@ const https = require("node:https");
 const ROOT = path.resolve(__dirname, "..");
 const HOST = "127.0.0.1";
 const API_PORT = Number(process.env.LIVE_HTTP_PORT || 5050);
+const EDGE_HOST = process.env.LIVE_EDGE_HOST || "localhost";
 const EDGE_PORT = Number(process.env.LIVE_EDGE_PORT || 443);
 
 let pass = 0;
@@ -100,11 +101,11 @@ function edgeGet(pathname) {
   return new Promise((resolve) => {
     const req = https.request(
       {
-        host: HOST,
+        host: EDGE_HOST,
         port: EDGE_PORT,
         path: pathname,
         method: "GET",
-        rejectUnauthorized: false,
+        servername: EDGE_HOST,
         headers: { Accept: "application/json" },
       },
       (res) => {
@@ -457,7 +458,7 @@ async function main() {
   console.log("Hardening check — source + live gateway + edge");
   console.log("  root: " + ROOT);
   console.log("  api:  http://" + HOST + ":" + API_PORT);
-  console.log("  edge: https://" + HOST + ":" + EDGE_PORT);
+  console.log("  edge: https://" + EDGE_HOST + ":" + EDGE_PORT);
 
   staticChecks();
   sanitizerChecks();

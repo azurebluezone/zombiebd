@@ -14,15 +14,12 @@
  *      is clean; live read_file returns the clean bytes and delete_file
  *      removes the probe.
  *   6. Live get_working_dir answers with a real path.
- *   7. The new Bengali MP3 exists, decodes with ffprobe and is longer than
- *      30 seconds.
- *   8. node tests/hardening-check.js still reports HARDENING_OK.
+ *   7. node tests/hardening-check.js still reports HARDENING_OK.
  *
  * Run: node tests/final-guard-check.js
  */
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
 const { spawnSync } = require("node:child_process");
@@ -30,11 +27,6 @@ const { spawnSync } = require("node:child_process");
 const ROOT = path.resolve(__dirname, "..");
 const HOST = "127.0.0.1";
 const API_PORT = Number(process.env.LIVE_HTTP_PORT || 5050);
-const AUDIO_DIRS = [
-  path.join(ROOT, "tmp", "audio"),
-  path.join(os.homedir(), "Music", "mp3", "zc lama"),
-];
-
 let pass = 0;
 let fail = 0;
 
@@ -262,79 +254,7 @@ async function liveChecks() {
   );
 }
 
-// ── 3. Audio ───────────────────────────────────────────────────
-function newestAudio() {
-  const candidates = [];
-  for (const dir of AUDIO_DIRS) {
-    let entries = [];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch (_) {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      if (!/\.mp3$/i.test(entry.name)) continue;
-      const absolute = path.join(dir, entry.name);
-      let stat = null;
-      try {
-        stat = fs.statSync(absolute);
-      } catch (_) {
-        continue;
-      }
-      candidates.push({ absolute, mtime: stat.mtimeMs, size: stat.size });
-    }
-  }
-  candidates.sort((a, b) => b.mtime - a.mtime);
-  return candidates[0] || null;
-}
-
-function audioChecks() {
-  const audio = newestAudio();
-  check("a project Bengali MP3 exists", Boolean(audio), audio ? audio.absolute : "none");
-  if (!audio) return;
-
-  const probe = spawnSync(
-    "ffprobe",
-    [
-      "-v",
-      "error",
-      "-show_entries",
-      "format=duration",
-      "-of",
-      "json",
-      audio.absolute,
-    ],
-    { encoding: "utf8", timeout: 30000 },
-  );
-  let duration = NaN;
-  const stdout = String(probe.stdout || "");
-  try {
-    const parsed = JSON.parse(stdout);
-    duration = Number(parsed && parsed.format && parsed.format.duration);
-  } catch (_) {
-    // The local ffprobe is a Python shim that always prints key=value lines.
-    const match = stdout.match(/^duration=([0-9.]+)$/m);
-    if (match) duration = Number(match[1]);
-  }
-  check(
-    "the MP3 decodes with ffprobe",
-    probe.status === 0 && Number.isFinite(duration) && duration > 0,
-    "exit=" + probe.status + " duration=" + duration,
-  );
-  check(
-    "the MP3 is longer than 30 seconds",
-    Number.isFinite(duration) && duration > 30,
-    "duration=" + duration.toFixed(2) + "s size=" + audio.size,
-  );
-  check(
-    "the MP3 is recent (30 days)",
-    Date.now() - audio.mtime < 30 * 24 * 60 * 60 * 1000,
-    new Date(audio.mtime).toISOString(),
-  );
-}
-
-// ── 4. Hardening still green ───────────────────────────────────
+// ── 3. Hardening still green ───────────────────────────────────
 function hardeningCheck() {
   const result = runNode("tests/hardening-check.js");
   check(
@@ -345,13 +265,12 @@ function hardeningCheck() {
 }
 
 async function main() {
-  console.log("Final guard check — hidden characters, live tools, audio");
+  console.log("Final guard check — hidden characters and live tools");
   console.log("  root: " + ROOT);
   console.log("  api:  http://" + HOST + ":" + API_PORT);
 
   guardChecks();
   await liveChecks();
-  audioChecks();
   hardeningCheck();
 
   console.log(

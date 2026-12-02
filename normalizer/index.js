@@ -420,26 +420,46 @@ function normalizeUsage(u) {
 // Returns an OpenAI chat.completion-shaped object. Never throws on shape
 // surprises: an unrecognised payload comes back with empty choices so the
 // caller's fallback policy can kick in instead of crashing.
+// The adapters name the wire dialect they were configured for. That name can
+// be wrong for a gateway that fronts several vendors (an "openai" custom
+// provider that returns Gemini candidates, an Ollama cloud relay, ...). The
+// per-provider if/else therefore belongs here as a STRUCTURAL fallback: try
+// the declared dialect first, then the dialect the payload actually looks
+// like. Nothing is keyed on a model or provider name.
+function convertDialect(raw, dialect) {
+  switch (dialect) {
+    case "groq":     return fromGroq(raw);
+    case "ollama":   return fromOllama(raw);
+    case "gemini":   return fromGemini(raw);
+    case "openai":   return fromOpenAI(raw);
+    case "anthropic": return fromAnthropic(raw);
+    case "bedrock":  return fromBedrock(raw);
+    case "llamacpp": return fromLlamaCpp(raw);
+    default:         return null;
+  }
+}
+
 function normalize(raw, opts) {
   opts = opts || {};
   let dialect = opts.dialect || detect(raw);
   if (dialect === "openai-compatible") dialect = "openai";
 
-  let out;
-  switch (dialect) {
-    case "groq":     out = fromGroq(raw); break;
-    case "ollama":   out = fromOllama(raw); break;
-    case "gemini":   out = fromGemini(raw); break;
-    case "openai":   out = fromOpenAI(raw); break;
-    case "anthropic": out = fromAnthropic(raw); break;
-    case "bedrock":  out = fromBedrock(raw); break;
-    case "llamacpp": out = fromLlamaCpp(raw); break;
-    default:
-      // Unknown dialect — try structurally before giving up.
-      if (Array.isArray(raw && raw.candidates)) out = fromGemini(raw);
-      else if (raw && raw.choices) out = fromOpenAI(raw);
-      else if (raw && raw.message) out = fromOllama(raw);
-      else out = null;
+  let out = convertDialect(raw, dialect);
+  if ((!out || !out.choices || !out.choices.length) && opts.dialect) {
+    const structural = detect(raw);
+    if (structural !== "unknown" && structural !== dialect) {
+      const retry = convertDialect(raw, structural);
+      if (retry && retry.choices && retry.choices.length) {
+        out = retry;
+        dialect = structural;
+      }
+    }
+  }
+  if (!out || !out.choices || !out.choices.length) {
+    // Last structural attempt for a payload no adapter named.
+    if (Array.isArray(raw && raw.candidates)) out = fromGemini(raw);
+    else if (raw && raw.choices) out = fromOpenAI(raw);
+    else if (raw && raw.message) out = fromOllama(raw);
   }
 
   if (!out || !out.choices || !out.choices.length) {
@@ -479,6 +499,7 @@ function createStreamNormalizer(opts) {
   let reasoning = "";
   let refusal = "";
   let finish = null;
+  let sentFinish = null;
   const calls = [];               // {index, id, name, args}
   const emittedIds = new Set();
   let sentRole = false;
@@ -617,6 +638,7 @@ function createStreamNormalizer(opts) {
 
     if (!hasPayload && !delta.tool_calls && !finish) return null;
 
+    if (finish) sentFinish = finish;
     return {
       id: "chatcmpl_stream",
       object: "chat.completion.chunk",
@@ -633,9 +655,14 @@ function createStreamNormalizer(opts) {
     };
   }
 
-  // Flush: called at end-of-stream so nothing buffered is lost.
+  // Flush: called at end-of-stream so nothing buffered is lost. A finish that
+  // already went out on the wire is not repeated; only genuinely new content,
+  // un-emitted tool calls or a not-yet-sent finish produce a frame.
   function flush() {
-    if (!content && !reasoning && !refusal && !finish && !calls.length) return null;
+    const pendingCalls = calls.some(function (c) { return !emittedIds.has(c.id); });
+    const hasNew = !!(content || reasoning || refusal || pendingCalls ||
+      (finish && finish !== sentFinish));
+    if (!hasNew) return null;
     if (!finish) finish = calls.length ? "tool_calls" : "stop";
     return buildChunk() || {
       id: "chatcmpl_stream",
