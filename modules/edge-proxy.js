@@ -282,7 +282,7 @@ function renderCaddy(cfg) {
   // handled by the tunnel/edge, while this Caddy owns only :443.
   const autoHttps =
     cfg.tlsMode === "internal" ? "\tauto_https disable_redirects" : "";
-  return fill(template, {
+  const rendered = fill(template, {
     HTTP_PORT: cfg.httpPort,
     HTTPS_PORT: cfg.httpsPort,
     MAIN_HOST: cfg.mainHost,
@@ -293,6 +293,13 @@ function renderCaddy(cfg) {
     LOCAL_SITE: renderCaddyLocalSite(cfg),
     TOOL_SITES: renderCaddyToolSites(cfg),
   });
+  // Empty optional placeholders leave a blank line in the global block and
+  // before a rendered local site. Collapse them so a rebuild is byte-identical
+  // to the already-deployed config instead of reporting cosmetic drift.
+  return rendered
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\n\n}/g, "\n}")
+    .replace(/\n+$/, "\n");
 }
 
 function renderNginx(cfg) {

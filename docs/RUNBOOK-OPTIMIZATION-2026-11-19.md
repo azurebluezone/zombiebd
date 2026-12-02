@@ -1100,19 +1100,19 @@ Gate: `pass_rate ≥ 0.90`, `injection_escapes = 0`, `p95 < provider timeout`, `
 <!-- ROADMAP_2026_11_21 -->
 **কেন এই section:** row 14 পর্যন্ত ১৪টি gate আলাদা contract-এ শেষ হয়েছে। বাকি কাজগুলো এক ক্রমে না লিখলে “test pass = real usage” ভুলটা আবার হবে। এই section-ই next work-এর একমাত্র ক্রম; §10.3 ইতিহাস, §11 আজকের audit।
 
-### 12.1 Verified state (live recheck 2026-11-29)
+### 12.1 Verified state (live recheck 2026-12-02)
 
 | বিষয় | প্রমাণ | মান |
 |---|---|---|
 | Gateway | `GET http://127.0.0.1:5050/health` | `healthy:true`, `version:3.2.1` |
-| Models / agents | একই `/health` | `621` / `9` |
-| Dist == source | `sha256sum api.js dist/api.js` | `45582d63…` (দুটোই এক) |
+| Models / agents | একই `/health` | `254` / `9` |
+| Dist == source | `sha256sum api.js dist/api.js` | `a42dc189…` (দুটোই এক) |
 | Done gates | §10.3 + syllabus PASS | ১৯ (row 1–19) |
 | Chat upload | `node tests/chat-upload-check.js` | `CHAT_UPLOAD_OK` 20/0; `.zombie/uploads` + provider parts |
 | MCP tools | `tools/list` | `101` |
 | Server state | `LIVE_SERVER_INDEPENDENT_OK` | `.zombie/` server-owned, `.zombiecoder/` read-only |
 | Surface policy | `SURFACE_POLICY_OK` | web-chat / mission / editor |
-| Edge | `curl https://127.0.0.1/health` | `200`; একটাই vhost (`tls internal`) |
+| Edge | `curl https://localhost/health` | `200`; configured sites only (`tls internal`) |
 | Suites | §13 + §18.3 | deterministic manifest 45/0; live/cloud-only residual documented |
 
 ### 12.2 Phase map — এখন কী আছে → এই ধাপে কী → শেষে কী বের হবে

@@ -311,11 +311,19 @@ async function main() {
   check("run 1: DB agent names match the English files", mismatch === 0, "mismatch=" + mismatch);
 
   const db1 = new DatabaseSync(DB_PATH);
-  const models = db1.prepare("SELECT COUNT(*) c FROM models").get().c;
+  const modelCacheTable = db1
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'models'")
+    .get();
   db1.exec("CREATE TABLE IF NOT EXISTS _start_lifecycle_marker (v TEXT NOT NULL)");
   db1.prepare("INSERT INTO _start_lifecycle_marker (v) VALUES (?)").run("keep-me");
   db1.close();
-  check("run 1: models table is seeded", models > 0, "models=" + models);
+  // The models table is a cache of a live /models sync, not a place to invent
+  // rows from .env. A cold isolated boot may legitimately have zero rows.
+  check(
+    "run 1: models cache table exists",
+    Boolean(modelCacheTable),
+    "models=" + (modelCacheTable ? "present" : "missing"),
+  );
 
   await stop(run1.child);
 

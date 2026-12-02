@@ -9919,7 +9919,7 @@ async function setRemoteMcpEnabled(name, enabled) {
   let entry = mcpRemoteClients.get(key);
   if (!entry) {
     const known = parseRemoteMcpServers().find((s) => s.name === key);
-    if (!known) return { ok: false, error: "Unknown MCP server: " + key };
+    if (!known) return { ok: false, error: "Unknown remote MCP server: " + key };
     entry = {
       name: key,
       url: known.url,
@@ -9965,7 +9965,7 @@ async function setRemoteMcpEnabled(name, enabled) {
 function removeRemoteMcpServer(name) {
   const key = String(name || "").trim();
   if (!mcpRemoteClients.has(key)) {
-    return { ok: false, error: "Unknown MCP server: " + key };
+    return { ok: false, error: "Unknown remote MCP server: " + key };
   }
   mcpRemoteClients.delete(key);
   const removedTools = removeRemoteMcpTools(key);

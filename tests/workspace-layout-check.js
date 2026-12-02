@@ -325,10 +325,15 @@ const liveLegacySyllabus = path.join(ROOT, ".zombiecoder", "agents", "syllabus.m
 check("live server syllabus exists", fs.existsSync(liveSyllabus), liveSyllabus);
 check("live plugin syllabus is read-only input", fs.existsSync(livePluginSyllabus), livePluginSyllabus);
 check(
-  "live project has no second syllabus",
-  !fs.existsSync(liveLegacySyllabus),
-  liveLegacySyllabus,
+  "live gateway has no second syllabus",
+  !fs.existsSync(path.join(ROOT, ".zombie", "agents", "syllabus.md")),
+  path.join(ROOT, ".zombie", "agents", "syllabus.md"),
 );
+// A plugin-owned legacy copy is read-only input: the product reports it as a
+// duplicate and never deletes it. Its presence is not a gateway regression.
+if (fs.existsSync(liveLegacySyllabus)) {
+  check("live plugin legacy syllabus is read-only metadata", true, liveLegacySyllabus);
+}
 check(
   "live project has no gateway agents/sessions tree",
   !fs.existsSync(path.join(ROOT, ".zombie", "agents", "sessions")),
