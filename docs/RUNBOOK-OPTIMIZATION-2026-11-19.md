@@ -1,7 +1,7 @@
 # RUNBOOK — Single-Truth Optimization (2026-11-19)
 
 **Scope:** `~/zombiebd` এবং এই মেশিনে চলা adjacent stacks।
-**Status:** `RELEASE_READY` — ১৯/১৯ backlog row DONE; row 19 `RELEASE_READY_OK pass=45 fail=0` ২০২৬-১১-২৬-এ পাশ করেছে। Row 16 `CLIENT_E2E_OK`, row 17 `VHOST_TRUTH_OK`, row 19 release gate — তিনটিরই command output §16–§18-এ। ২৬ নভেম্বরের ময়না তদন্তে নতুন ঝুঁকি §15-এ; live/cloud-only suite-গুলো এখনো আলাদা (§18.3)।
+**Status:** `RELEASE_READY` — ১৯/১৯ backlog row DONE; row 19-এর historical ফল `45/0` (২০২৬-১১-২৬), stale suite retire করার পর current branch-এ `44/0`। Row 16 `CLIENT_E2E_OK`, row 17 `VHOST_TRUTH_OK`, row 19 release gate — তিনটিরই command output §16–§18-এ। live/cloud-only suite-গুলো এখনো আলাদা (§18.3)।
 **Entry point (আগে এটা পড়ো):** `docs/PLAN-2026-11-20.md` — ১০ phase, gate ও সময়সহ সংক্ষিপ্ত করণীয়; narration `/home/sahon/Music/mp3/zbd/today/zbd-plan-2026-11-20.mp3` (424.1s, 2,544,860 bytes)।
 **Closed contracts:** `gc-mwnurzwx` → `RETIRE_AUDIO_OK` (Monu retire + runbook narration); `gc-mwnvesuc` → `PLAN_AUDIO_OK` (plan doc + narration); `gc-mwptx62a` → `SURFACE_POLICY_OK` (surface policy table); `gc-mwpu10ck` → `DOCS_CURRENT_OK` (row 13 release); `gc-mwpuupxk` → `CHAT_UPLOAD_OK` (row 14 chat attachments)।
 **Evidence rule:** প্রতিটি দাবির পাশে `path:line`, command output বা exit code আছে। যা probe করা হয়নি তা `UNVERIFIED`।
@@ -1113,7 +1113,7 @@ Gate: `pass_rate ≥ 0.90`, `injection_escapes = 0`, `p95 < provider timeout`, `
 | Server state | `LIVE_SERVER_INDEPENDENT_OK` | `.zombie/` server-owned, `.zombiecoder/` read-only |
 | Surface policy | `SURFACE_POLICY_OK` | web-chat / mission / editor |
 | Edge | `curl https://localhost/health` | `200`; configured sites only (`tls internal`) |
-| Suites | §13 + §18.3 | deterministic manifest 45/0; live/cloud-only residual documented |
+| Suites | §13 + §18.3 | deterministic manifest 44/0; live/cloud-only residual documented |
 
 ### 12.2 Phase map — এখন কী আছে → এই ধাপে কী → শেষে কী বের হবে
 
@@ -1412,7 +1412,7 @@ node tests/api-line-audit-check.js        # API_LINE_AUDIT_OK pass=14 fail=0
 
 **Gate:** `node tests/release-ready-check.js` (exit 0, marker `RELEASE_READY_OK`)।
 
-**2026-11-29 recheck:** `GET /health` → `healthy:true`, `3.2.1`, `621` models, `9` agents; `api.js == dist/api.js` (`45582d63…`), Caddyfile byte-equal; PLAN snapshot ও model count সংশোধিত। Release gate-এর 45/0 ফল অপরিবর্তিত — model catalog বদলালেও code/manifest বদলায়নি।
+**2026-12-02 recheck:** `GET /health` → `healthy:true`, `3.2.1`, `254` models, `9` agents; `api.js == dist/api.js` (`a42dc189…`), Caddyfile byte-equal; PLAN snapshot ও model count সংশোধিত। Stale suite retire করার পর release gate `44/0`; historical 45/0 §18-এ সংরক্ষিত।
 
 ### 18.1 Gate behavior
 
