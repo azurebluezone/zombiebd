@@ -557,5 +557,21 @@ commit, so this push adds and updates only; it does not delete remote assets.
 
 The release gate is `tests/cwd-push-20261207.sh`. It requires the probe file,
 the three report markers above, the five ignore entries, a clean worktree, and
-`HEAD == origin/main`, then prints `CWD_PUSH_OK`. The exact commit id is the
-`HEAD` that gate verifies; `git log -1 --format='%H %s'` is the durable record.
+`HEAD == origin/main`, then prints `CWD_PUSH_OK`.
+
+Result of the push:
+
+```text
+To https://github.com/azurebluezone/zombiebd.git
+   04a5867..5e11264  main -> main
+push_exit=0
+
+HEAD        = 5e11264caf5004871e9a1ba74e0577a7f7f07a5f
+origin/main = 5e11264caf5004871e9a1ba74e0577a7f7f07a5f
+git status --porcelain -> 0 lines
+
+CWD_PUSH_OK probe=workspaces/cwd-probe-20261207 head=5e11264 origin=https://github.com/azurebluezone/zombiebd.git
+```
+
+Work commit: `5e11264 feat(projects,mcp): per-user projects, truthful MCP
+identity, cross-directory probe`.
