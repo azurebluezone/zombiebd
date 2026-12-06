@@ -27,6 +27,54 @@ const { normalize, createStreamNormalizer } = require("../normalizer");
 
 const DIALECT = "gemini";
 
+// Gemini 3.x attaches an opaque thoughtSignature to each functionCall part and
+// rejects the follow-up turn if that part is replayed without it. OpenAI
+// clients have no field for this private value and generally drop it when they
+// echo a tool call, so the adapter remembers it by call id for the next turn.
+// It is process-local routing state, never a credential and never sent to the
+// client except in the tool_call object that already carries the call id.
+const THOUGHT_TTL_MS = 10 * 60 * 1000;
+const THOUGHT_MAX = 512;
+const thoughtSignatures = new Map();
+
+function pruneThoughtSignatures(now) {
+  for (const [id, entry] of thoughtSignatures) {
+    if (entry.expires <= now) thoughtSignatures.delete(id);
+  }
+  while (thoughtSignatures.size > THOUGHT_MAX) {
+    thoughtSignatures.delete(thoughtSignatures.keys().next().value);
+  }
+}
+
+function rememberThoughtSignature(id, signature) {
+  if (!id || !signature) return;
+  const now = Date.now();
+  pruneThoughtSignatures(now);
+  thoughtSignatures.set(String(id), {
+    signature: String(signature),
+    expires: now + THOUGHT_TTL_MS,
+  });
+}
+
+function thoughtSignatureFor(id) {
+  if (!id) return "";
+  const entry = thoughtSignatures.get(String(id));
+  if (!entry) return "";
+  if (entry.expires <= Date.now()) {
+    thoughtSignatures.delete(String(id));
+    return "";
+  }
+  return entry.signature;
+}
+
+function rememberCallSignatures(calls) {
+  if (!Array.isArray(calls)) return;
+  for (const call of calls) {
+    if (!call || !call.id) continue;
+    rememberThoughtSignature(call.id, call.thought_signature || call.thoughtSignature);
+  }
+}
+
 function cfgOf(cfg) {
   return Object.assign({}, cfg, {
     baseUrl: defaults.resolveBaseUrl("gemini", cfg.baseUrl, { env: process.env }),
@@ -104,7 +152,8 @@ function toContents(messages) {
         const part = { functionCall: call };
         // Gemini 3.x returns an opaque thoughtSignature on the model's
         // functionCall part and rejects the next turn if it is missing.
-        const signature = t.thought_signature || t.thoughtSignature;
+        const signature =
+          t.thought_signature || t.thoughtSignature || thoughtSignatureFor(t.id);
         if (signature) part.thoughtSignature = signature;
         parts.push(part);
       }
@@ -280,9 +329,15 @@ async function chat(cfg, params) {
   catch (e) {
     return { ok: false, statusCode: res.statusCode, error: "invalid JSON: " + e.message, raw: res.body };
   }
+  const normalized = normalize(parsed, { dialect: DIALECT, provider: c.id });
+  const message = normalized && normalized.choices && normalized.choices[0] &&
+    normalized.choices[0].message;
+  if (message && Array.isArray(message.tool_calls)) {
+    rememberCallSignatures(message.tool_calls);
+  }
   return {
     ok: true, statusCode: res.statusCode, raw: parsed,
-    normalized: normalize(parsed, { dialect: DIALECT, provider: c.id }),
+    normalized,
   };
 }
 
@@ -372,6 +427,8 @@ async function chatStream(cfg, params, onDelta) {
       raw: res.text,
     };
   }
+
+  rememberCallSignatures(calls);
 
   return {
     ok: !!(content || calls.length),

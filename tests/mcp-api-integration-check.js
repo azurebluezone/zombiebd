@@ -46,6 +46,7 @@ async function main() {
   await check("negotiation echoes supported versions and falls back to the newest", () => {
     assert.strictEqual(mcp.PROTOCOL_VERSION, mcp.SUPPORTED_PROTOCOL_VERSIONS[0]);
     assert.deepStrictEqual(mcp.SUPPORTED_PROTOCOL_VERSIONS, [
+      "2025-11-25",
       "2025-06-18",
       "2025-03-26",
       "2024-11-05",

@@ -43,9 +43,10 @@ const {
   workspaceFingerprint,
 } = require("./workspace");
 
-const PROTOCOL_VERSION = "2025-06-18";
+const PROTOCOL_VERSION = "2025-11-25";
 
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
+  "2025-11-25",
   "2025-06-18",
   "2025-03-26",
   "2024-11-05",
@@ -273,17 +274,19 @@ function validateMcpHeaders(headers) {
 }
 
 /**
- * A stable session id for one editor + workspace pair. Re-initializing the same
- * editor on the same workspace keeps the id, so a client can reuse it across
- * reconnects without the server storing per-connection state.
+ * A session id for one editor + workspace pair. Callers that pass a `nonce`
+ * (the initialize handler does) get a unique id per live connection, so a late
+ * DELETE for an old id can never remove the client that reconnected. Without a
+ * nonce the id stays stable for callers that only need a workspace handle.
  */
 function sessionIdFor(spec) {
   const s = spec || {};
   const editorId = s.editor && s.editor.id ? s.editor.id : clean(s.editor) || "client";
   const workspaceDir = clean(s.workspaceDir) || "no-workspace";
+  const nonce = clean(s.nonce);
   const digest = crypto
     .createHash("sha256")
-    .update(editorId + "\u0000" + workspaceDir)
+    .update(editorId + "\u0000" + workspaceDir + (nonce ? "\u0000" + nonce : ""))
     .digest("hex")
     .slice(0, 24);
   return "zc-" + digest;

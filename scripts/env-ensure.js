@@ -8,7 +8,9 @@
  *
  *   node scripts/env-ensure.js
  *   node scripts/env-ensure.js --fresh
- *   node scripts/env-ensure.js --ollama-model lfm3:1.7b
+ *
+ * Model aliases are operator policy, never derived from a discovered local
+ * server: the installer runs no Ollama probe and writes no alias here.
  *
  * Only key names are printed. Values, especially keys and tokens, never are.
  */
@@ -21,8 +23,6 @@ const ROOT = path.resolve(__dirname, "..");
 const ENV_FILE = path.join(ROOT, ".env");
 const EXAMPLE = path.join(ROOT, ".env.example");
 const FRESH = process.argv.includes("--fresh");
-const ollamaIndex = process.argv.indexOf("--ollama-model");
-const OLLAMA_MODEL = ollamaIndex !== -1 ? String(process.argv[ollamaIndex + 1] || "").trim() : "";
 
 function argValue(flag) {
   const index = process.argv.indexOf(flag);
@@ -68,13 +68,6 @@ function setKey(text, key, value) {
   return base + line + "\n";
 }
 
-function splitList(value) {
-  return String(value || "")
-    .split(",")
-    .map((v) => v.trim())
-    .filter(Boolean);
-}
-
 let text = read(ENV_FILE);
 
 if (APP_URL_ARG) {
@@ -117,17 +110,6 @@ if (FRESH) {
   }
 }
 
-if (OLLAMA_MODEL) {
-  const canonical = resolvedValue("BRIDGE_UPSTREAM_MODEL") || OLLAMA_MODEL;
-  const existing = splitList(resolved.get("MODEL_ALIASES") || "");
-  const hasLlamaLocal = existing.some((entry) => entry.split(":")[0] === "llama-local");
-  if (FRESH || !hasLlamaLocal) {
-    const rest = existing.filter((entry) => entry.split(":")[0] !== "llama-local");
-    rest.push("llama-local:" + canonical);
-    text = setKey(text, "MODEL_ALIASES", rest.filter(Boolean).join(","));
-  }
-}
-
 const before = read(ENV_FILE);
 if (text !== before) {
   const mode = fs.statSync(ENV_FILE).mode;
@@ -139,4 +121,3 @@ console.log("ENV_ENSURE_OK keys_added=" + (added.length ? added.join(",") : "non
 if (generated.length) {
   console.log("ENV_SECRETS_WRITTEN keys=" + generated.join(",") + " (values not printed)");
 }
-if (OLLAMA_MODEL) console.log("ENV_OLLAMA_ALIAS llama-local -> " + OLLAMA_MODEL);

@@ -118,12 +118,14 @@ const {
   sanitizeForWrite,
 } = require("./lib/text-integrity.js");
 const { isLoopbackHost, normalizeHost } = require("./lib/net.js");
+const { isClientAbort } = require("./lib/client-abort.js");
 const { chooseUsableModel } = require("./lib/model-choice.js");
 const { loadAgentFiles, getAgentById, listAgentIds, resolveAgentModel } = require("./agent");
 const systemInfo = require("./lib/system-info.js");
 const { verifySessionWithDomain } = require("./lib/session-verify.js");
 const { classifyDbError } = require("./lib/db-guard.js");
 const adminAuth = require("./lib/admin-auth.js");
+const usersAuth = require("./lib/users-auth.js");
 const fsScope = require("./lib/fs-scope.js");
 const missionPrivilege = require("./lib/mission-privilege.js");
 const {
@@ -150,7 +152,11 @@ const antiDoteSetGoalContract = goalsModule.setGoalContract;
 const antiDoteExecute = goalsModule.executeContract;
 const antiDoteVerifyOutput = verifyModule.verifyContract;
 const mcpProtocol = require("./modules/mcp-protocol.js");
+// Truthful MCP client attribution: an editor identity (JetBrains/OpenCode),
+// never a project directory. Pure module so the offline test can prove it.
+const mcpIdentity = require("./lib/mcp-identity.js");
 const contextModule = require("./modules/context.js");
+const wsParse = require("./modules/ws-parse.js");
 const { pickEntries } = contextModule;
 const { buildSystemPrompt, fitPrompt, estimateTokens } = require("./modules/system-prompt.js");
 const providerModels = require("./modules/provider-models.js");
@@ -178,6 +184,14 @@ const providerTransport = require("./provider/transport");
 const providerCapabilities = require("./provider/capabilities");
 const providerSecretStore = require("./lib/secret-store");
 const adminApi = require("./lib/admin-routes");
+// Projects layer (2026-12-07): per-user project rows own a directory, and a
+// browser execution binds its session to that directory.
+const adminProjects = require("./lib/admin-projects");
+const projectsStore = require("./lib/projects-store.js");
+const mcpServers = require("./lib/mcp-servers");
+const adminDbTools = require("./lib/admin-db-tools");
+const adminLogs = require("./lib/admin-logs");
+const smartRoute = require("./lib/smart-route");
 const adminSession = require("./lib/admin-session");
 
 // The panel is an optional client. public/admin.html is served when present;
@@ -238,13 +252,31 @@ function adminApiContext() {
     normalizeProviderPriorities,
     get DISABLED_MODELS() { return DISABLED_MODELS; },
     get db() { return MODELS_DB; },
+    authFromRequest,
+    smartRoute,
+    clearAgentModelCache,
     refreshAgents,
     get agents() { return AGENTS; },
+    // Optional admin modules: MCP registry + database tools.
+    dataDir: RUNTIME_PATHS.dataDir,
+    dbPath: RUNTIME_PATHS.dbPath,
+    projectRoot: PROJECT_ROOT,
+    // Runtime log rack: the exact file and dir zc-log writes (LOG_DIR env wins).
+    get logDir() { return RUNTIME_PATHS.logDir; },
+    get logFile() { return zclog.file; },
+    externalMcp,
+    externalMcpConfig: externalMcp.CONFIG_FILE,
+    remoteMcpList: listRemoteMcpServers,
+    addRemoteMcp: addRemoteMcpServer,
+    setRemoteMcpEnabled,
+    removeRemoteMcp: removeRemoteMcpServer,
+    syncRemoteMcp: syncAllRemoteMCPs,
   };
 }
 // Unified structured log (logs/zc.jsonl). Path resolves from THIS file's
 // location — works no matter where the project is checked out.
 const zclog = require("./lib/zc-log");
+const requestContext = require("./lib/request-context");
 
 // ─── Domain Configuration (per-server identity) ──────────────
 const {
@@ -296,7 +328,7 @@ const PERSONAS_FILE = path.resolve(
   process.env.PERSONAS_FILE || "./PERSONAS.md",
 );
 const SESSION_TTL_MS = parseInt(process.env.SESSION_TTL || "86400000", 10);
-const MAX_HISTORY = parseInt(process.env.MAX_HISTORY || DEFAULTS.MAX_HISTORY, 10); // reduced from 20→10: 50k+ token history overwhelms free tier models
+const MAX_HISTORY = parseInt(process.env.MAX_HISTORY || DEFAULTS.MAX_HISTORY, 10); // reduced from 20→10: 50k+ token history overwhelms small models
 const GIT_PERSONAS_URL = process.env.GIT_PERSONAS_URL || "";
 
 // ─── User-Agent Constant ────────────────────────────────────
@@ -546,7 +578,47 @@ function autoSetupConfig() {
   // 2) Default config templates (in-memory, not separate files)
   // Every URL is derived from APP_URL; no port or scheme is written by hand.
   const publicOrigin = (DOMAIN_CFG.appUrl || `http://localhost:${PORT}`).replace(/\/+$/, "");
-  const wsOrigin = publicOrigin.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
+  // JetBrains and other IDE clients connect to the MCP endpoint directly, so the
+  // origin must carry the real listening port. APP_URL is often just
+  // `http://127.0.0.1` (no port), which sent editors to port 80 and failed.
+  const mcpServerOrigin = (() => {
+    try {
+      const u = new URL(publicOrigin);
+      const cert = process.env.HTTPS_CERT_PATH || "";
+      const key = process.env.HTTPS_KEY_PATH || "";
+      const httpsReady = !!(
+        cert &&
+        key &&
+        fs.existsSync(cert) &&
+        fs.existsSync(key)
+      );
+      const loopback =
+        u.hostname === "127.0.0.1" ||
+        u.hostname === "localhost" ||
+        u.hostname === "::1" ||
+        u.hostname === "[::1]";
+      // On loopback, use the scheme that actually has a listener: the TLS
+      // listener only starts when both cert and key exist. APP_URL says
+      // https://127.0.0.1, but with no cert that port never opens, so editors
+      // were sent to a dead endpoint.
+      if (loopback && !httpsReady) {
+        u.protocol = "http:";
+        if (!u.port) u.port = String(PORT);
+      } else if (!u.port) {
+        u.port = String(
+          u.protocol === "https:"
+            ? process.env.HTTPS_PORT || DEFAULTS.HTTPS_PORT
+            : PORT,
+        );
+      }
+      return u.origin;
+    } catch (_) {
+      return publicOrigin;
+    }
+  })();
+  const mcpWsOrigin = mcpServerOrigin
+    .replace(/^http:/, "ws:")
+    .replace(/^https:/, "wss:");
   const defaults = {
     "version.json": {
       version: "3.2.1",
@@ -560,11 +632,11 @@ function autoSetupConfig() {
     },
     "mcp-config.json": {
       name: "Mission Barisal Gateway",
-      transport: { type: "http", url: publicOrigin + "/mcp" },
+      transport: { type: "http", url: mcpServerOrigin + "/mcp" },
       endpoints: {
-        http: publicOrigin,
+        http: mcpServerOrigin,
         uds: UDS_PATH,
-        ws: wsOrigin,
+        ws: mcpWsOrigin,
       },
       tools: [
         "read_file",
@@ -588,7 +660,7 @@ function autoSetupConfig() {
     "vscode.json": {
       editor: "vscode",
       settings: {
-        "mission-barisal.serverUrl": publicOrigin,
+        "mission-barisal.serverUrl": mcpServerOrigin,
         "mission-barisal.udsPath": UDS_PATH,
         "mission-barisal.agentMode": "mission",
       },
@@ -596,15 +668,30 @@ function autoSetupConfig() {
     "jetbrains.json": {
       editor: "jetbrains",
       settings: {
-        "mission-barisal.serverUrl": publicOrigin,
+        "mission-barisal.serverUrl": mcpServerOrigin,
         "mission-barisal.udsPath": UDS_PATH,
         "mission-barisal.agentMode": "mission",
+      },
+    },
+    // JetBrains AI Assistant reads a `mcpServers` block for remote HTTP
+    // servers. The X-MCP-Client-Dir header is how the server learns the IDE
+    // project without roots; the timeout covers the client's coroutine
+    // deadline ("LazyStandaloneCoroutine was cancelled").
+    "jetbrains-ai.json": {
+      mcpServers: {
+        "mission-barisal": {
+          url: mcpServerOrigin + "/mcp",
+          headers: {
+            "X-MCP-Client-Dir": RUNTIME_PATHS.appRoot,
+          },
+          timeout: 120000,
+        },
       },
     },
     "editor-config.json": {
       version: "1.0",
       global: {
-        serverUrl: publicOrigin,
+        serverUrl: mcpServerOrigin,
         udsPath: UDS_PATH,
         agentMode: "mission",
         autoConnect: true,
@@ -789,6 +876,11 @@ function getModelName(m) {
 function getApiModelName(m) {
   return typeof m === "string" ? m : m.apiModel || m.name;
 }
+// "free" is a catalog naming convention, not a grant. A provider can list a
+// paid id whose name does not say free; do not advertise it as free.
+function isFreeCatalogEntry(name, apiModel, providerName) {
+  return /free/i.test([name, apiModel, providerName].filter(Boolean).join(" "));
+}
 
 // Resolve public model name to API provider model name (masking reverse)
 // providerId parameter added: searches within specific provider only.
@@ -891,6 +983,13 @@ function parseCustomModelsEnv(str) {
 // Haq Mawla normalizer converts all provider responses to OpenAI format.
 // competitionRouter: model -> provider -> API call -> normalize -> agent
 //
+// A placeholder value ("<YOUR_..._KEY>") is not a credential. Reject it for
+// every provider, not just one, so a copied .env cannot send "YOUR_KEY" upstream.
+function usableProviderKey(raw) {
+  const value = String(raw == null ? "" : raw).trim();
+  return /^(<.*>|\{\{.*\}\}|YOUR_|CHANGEME|xxx+)$/i.test(value) ? "" : value;
+}
+
 // NO HARDCODED MODELS — every provider loads its model list from env:
 //   OPENCODE_MODELS, GROQ_MODELS, GEMINI_MODELS, CUSTOM_PROVIDER_N_MODELS
 // Priorities also come from env: OPENCODE_PRIORITY, GROQ_PRIORITY, ...
@@ -900,41 +999,32 @@ const PROVIDER_CONFIG = {
     baseUrl: providerDefaults.resolveBaseUrl("opencode", process.env.OPENCODE_BASE, {
       env: process.env,
     }),
-    // A placeholder value ("<YOUR_..._KEY>") is not a credential. Treating it
-    // as one sent a literal placeholder upstream and produced confusing 401s
-    // instead of the provider simply being unavailable. An empty/placeholder
-    // key now disables this provider; every other provider keeps working.
-    key:
-      /^(<.*>|\{\{.*\}\}|YOUR_|CHANGEME|xxx+)$/i.test(
-        (process.env.OPENCODE_API_KEY || "").trim()
-      )
-        ? ""
-        : process.env.OPENCODE_API_KEY || "",
+    key: usableProviderKey(process.env.OPENCODE_API_KEY),
     priority: parseInt(process.env.OPENCODE_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: process.env.OPENCODE_TYPE || "openai",
     models: parseModelsEnv(process.env.OPENCODE_MODELS || ""),
   },
-  // ── Groq (Secondary Fallback) ────────────────────────────
-  // Acts as a pipeline provider — routes model names to their Groq equivalents.
-  // When OpenCode fails, Groq serves as fallback.
+  // ── Groq ─────────────────────────────────────────────────
+  // One provider among the others: whichever healthy provider advertises a
+  // requested model is eligible, in normal priority order.
   groq: {
     name: "Groq",
     baseUrl: providerDefaults.resolveBaseUrl("groq", process.env.GROQ_BASE, {
       env: process.env,
     }),
-    key: process.env.GROQ_API_KEY || "",
+    key: usableProviderKey(process.env.GROQ_API_KEY),
     priority: parseInt(process.env.GROQ_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: process.env.GROQ_TYPE || "openai",
     models: parseModelsEnv(process.env.GROQ_MODELS || ""),
   },
-  // ── Gemini (Tertiary) ──────────────────────────────────────
-  // Requires API key — OpenCode -> Groq -> Gemini fallback chain
+  // ── Gemini ────────────────────────────────────────────────
+  // One provider among the others; capability and health decide routing.
   gemini: {
     name: "Gemini",
     baseUrl: providerDefaults.resolveBaseUrl("gemini", process.env.GEMINI_BASE, {
       env: process.env,
     }),
-    key: process.env.GEMINI_API_KEY || "",
+    key: usableProviderKey(process.env.GEMINI_API_KEY),
     priority: parseInt(process.env.GEMINI_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: "gemini", // special: Gemini API (NOT OpenAI-compatible)
     models: parseModelsEnv(process.env.GEMINI_MODELS || ""),
@@ -942,28 +1032,23 @@ const PROVIDER_CONFIG = {
   // ── Cloudflare — REMOVED as a provider (2026-10-11, user request).
   //    No CF_* env vars, no provider entry, no DB rows, no docs. The generic
   //    CUSTOM_PROVIDER_N_* env mechanism covers any future OpenAI-compatible GW.
-  // ── Ollama (Local + Cloud LLM) ─────────────────────────
-  // First-class provider (NOT a custom_N provider). Serves local models
-  // pulled via `ollama pull` AND cloud models (when the Ollama server's
-  // cloud remote is reachable: OLLAMA_REMOTES / OLLAMA_NO_CLOUD) — both
-  // surface through the same /v1/models endpoint, so dynamic discovery
-  // yields "cloud if API else local" behaviour automatically.
+  // ── Ollama ───────────────────────────────────────────────
+  // One provider with one wire dialect. Whether the configured base URL is
+  // a loopback server or a hosted endpoint changes nothing in routing; the
+  // same adapter, capability gate, and normalizer handle both.
   ollama: {
     name: "Ollama",
     baseUrl: providerDefaults.resolveBaseUrl("ollama", process.env.OLLAMA_BASE, {
       env: process.env,
       dialect: process.env.OLLAMA_DIALECT || "",
     }),
-    // Local Ollama uses OLLAMA_API_KEY only. The cloud credential belongs to
-    // the separate ollama_cloud provider; a fallback here silently sent the
-    // cloud key to a local server and made the two providers indistinguishable.
-    key: process.env.OLLAMA_API_KEY || "",
+    // Each provider has its own credential; no fallback key is shared.
+    key: usableProviderKey(process.env.OLLAMA_API_KEY),
     priority: parseInt(process.env.OLLAMA_PRIORITY || "999", 10), // NaN-proof: unset → lowest
     type: process.env.OLLAMA_TYPE || "openai",
-    // adapterFor() matches the provider id before `type`, so OLLAMA_DIALECT
-    // selects the wire format. Set openai for /v1 endpoints; empty keeps the
-    // native /api/chat path.
-    dialect: process.env.OLLAMA_DIALECT || "",
+    // The dialect, not the provider id, selects the wire format. "ollama"
+    // means the native /api/chat path; "openai" means /v1/chat/completions.
+    dialect: process.env.OLLAMA_DIALECT || "ollama",
     // Provider calls can exceed the 60s transport default while still
     // producing a valid answer. Both deadlines come from one resolver.
     ...resolveProviderTimeouts("ollama", process.env),
@@ -974,20 +1059,19 @@ const PROVIDER_CONFIG = {
     // gateway runs). This is a capability, not a "local" category.
     dynamicModels: true,
   },
-  // ── Ollama Cloud (first-class provider) ────────────────────
-  // Same native /api/chat dialect as local Ollama, but at ollama.com with a
-  // Bearer key. Kept separate so the key never leaks into the local path and
-  // so the model lists (local tags vs cloud catalog) stay independent.
+  // ── Ollama Hosted ─────────────────────────────────────────
+  // A second Ollama provider with its own credential and model list. It uses
+  // the same native dialect; nothing in routing treats it as a "cloud" type.
   ollama_cloud: {
-    name: "Ollama Cloud",
+    name: "Ollama Hosted",
     baseUrl: providerDefaults.resolveBaseUrl("ollama_cloud", process.env.OLLAMA_CLOUD_BASE, {
       env: process.env,
       dialect: process.env.OLLAMA_CLOUD_DIALECT || "",
     }),
-    key: process.env.OLLAMA_CLOUD_API_KEY || "",
+    key: usableProviderKey(process.env.OLLAMA_CLOUD_API_KEY),
     priority: parseInt(process.env.OLLAMA_CLOUD_PRIORITY || "999", 10),
     type: process.env.OLLAMA_CLOUD_TYPE || "openai",
-    dialect: process.env.OLLAMA_CLOUD_DIALECT || "",
+    dialect: process.env.OLLAMA_CLOUD_DIALECT || "ollama",
     // Same resolver as the local Ollama entry, with the cloud env prefix.
     ...resolveProviderTimeouts("ollama_cloud", process.env),
     models: parseCustomModelsEnv(process.env.OLLAMA_CLOUD_MODELS || ""),
@@ -1002,7 +1086,7 @@ const PROVIDER_CONFIG = {
     baseUrl: providerDefaults.resolveBaseUrl("bridge", process.env.BRIDGE_BASE, {
       env: process.env,
     }),
-    key: process.env.BRIDGE_API_KEY || "",
+    key: usableProviderKey(process.env.BRIDGE_API_KEY),
     priority: parseInt(process.env.BRIDGE_PRIORITY || "999", 10),
     type: "openai",
     models: parseCustomModelsEnv(process.env.BRIDGE_MODELS || ""),
@@ -1045,13 +1129,17 @@ console.log(
     _bridgeTimeout.streamTimeout,
 );
 
-// Explicit provider off switch (env). The entry stays in PROVIDER_CONFIG so
-// admin code that reads it never hits undefined; every resolve/sync/catalog
-// path checks `enabled === false` and skips it. OPENCODE_ENABLED=false keeps
-// the Zen free tier closed after its malformed-stream failures.
-if (String(process.env.OPENCODE_ENABLED || "").toLowerCase() === "false") {
-  PROVIDER_CONFIG.opencode.enabled = false;
-  PROVIDER_CONFIG.opencode.envDisabled = true;
+// One env off switch for every built-in provider. The entry stays in
+// PROVIDER_CONFIG so admin code never hits undefined; resolve/sync/catalog
+// paths check `enabled === false` and skip it. No provider has a private
+// switch, and a disabled provider cannot be reopened from the panel.
+for (const [providerId, provider] of Object.entries(PROVIDER_CONFIG)) {
+  const raw = process.env[providerId.toUpperCase() + "_ENABLED"];
+  if (raw == null) continue;
+  if (/^(false|0|off|no)$/i.test(String(raw).trim())) {
+    provider.enabled = false;
+    provider.envDisabled = true;
+  }
 }
 
 // ─── Dynamic Custom Provider Loader ─────────────────────────
@@ -1269,44 +1357,145 @@ function initModelsDb(attempt) {
       CREATE INDEX IF NOT EXISTS idx_agents_enabled ON agents(enabled);
 
       -- PHASE B (2026-08-10): users + sessions tables (minimal API auth).
-      -- api_key is stored as sha256 hex (never plaintext). sessions hold
-      -- short-lived bearer tokens issued by /api/auth/verify.
+      -- Extended 2026-12-06: profile, role/admin flag, status/source, device
+      -- metadata, API quota/expiry/token. api_key and password_hash are stored
+      -- as hashes (never plaintext); sessions hold short-lived bearer tokens.
       CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
+        email TEXT DEFAULT '',
+        phone TEXT DEFAULT '',
+        password_hash TEXT DEFAULT '',
+        role TEXT DEFAULT 'user',
+        is_admin INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'active',
+        source TEXT DEFAULT 'admin',
+        uuid TEXT DEFAULT '',
+        session_cookie TEXT DEFAULT '',
+        last_ip TEXT DEFAULT '',
+        device_info TEXT DEFAULT '',
         api_key TEXT NOT NULL UNIQUE,
+        api_key_enc TEXT DEFAULT '',
+        api_limit INTEGER DEFAULT 0,
+        api_used INTEGER DEFAULT 0,
+        api_expires_at INTEGER DEFAULT 0,
+        token_prefix TEXT DEFAULT '',
+        password_reset_at INTEGER DEFAULT 0,
+        verified_at INTEGER DEFAULT 0,
+        last_seen INTEGER DEFAULT 0,
         enabled INTEGER DEFAULT 1,
         token_limit INTEGER DEFAULT 0,
         valid_days INTEGER DEFAULT 0,
         token_used INTEGER DEFAULT 0,
         expires_at INTEGER DEFAULT 0,
-        created_at INTEGER DEFAULT 0
+        created_at INTEGER DEFAULT 0,
+        updated_at INTEGER DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id),
         token TEXT NOT NULL,
         created_at INTEGER DEFAULT 0,
-        expires_at INTEGER DEFAULT 0
+        expires_at INTEGER DEFAULT 0,
+        verified INTEGER DEFAULT 0,
+        verified_at INTEGER DEFAULT 0,
+        last_seen INTEGER DEFAULT 0,
+        ip TEXT DEFAULT '',
+        user_agent TEXT DEFAULT '',
+        device_info TEXT DEFAULT ''
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token);
       CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
     `);
-    // UI-1 migration: add token_limit / valid_days / token_used / expires_at
-    // to an existing users table (idempotent — safe on fresh installs too).
+    // Account migration (2026-12-06): an existing DB gets every profile,
+    // admin, status, device and API-quota column. Idempotent on fresh DBs.
     try {
       const cols = MODELS_DB.prepare("PRAGMA table_info(users)").all().map((c) => c.name);
+      const hadApiKey = cols.includes("api_key");
       const addCol = (col, ddl) => {
         if (!cols.includes(col)) {
           MODELS_DB.prepare("ALTER TABLE users ADD COLUMN " + ddl).run();
+          cols.push(col);
         }
       };
+      // Legacy tables predate the account feature, so every column the boot
+      // seed and the admin routes read must be added before they run. api_key
+      // is the auth identity: a migrated row gets a unique sentinel (never a
+      // usable key) so the seed's ON CONFLICT(api_key) still matches.
+      addCol("name", "name TEXT NOT NULL DEFAULT ''");
+      addCol("api_key", "api_key TEXT NOT NULL DEFAULT ''");
+      addCol("email", "email TEXT DEFAULT ''");
+      addCol("phone", "phone TEXT DEFAULT ''");
+      addCol("password_hash", "password_hash TEXT DEFAULT ''");
+      addCol("role", "role TEXT DEFAULT 'user'");
+      addCol("is_admin", "is_admin INTEGER DEFAULT 0");
+      addCol("status", "status TEXT DEFAULT 'active'");
+      addCol("source", "source TEXT DEFAULT 'admin'");
+      addCol("uuid", "uuid TEXT DEFAULT ''");
+      addCol("session_cookie", "session_cookie TEXT DEFAULT ''");
+      addCol("last_ip", "last_ip TEXT DEFAULT ''");
+      addCol("device_info", "device_info TEXT DEFAULT ''");
+      addCol("api_limit", "api_limit INTEGER DEFAULT 0");
+      addCol("api_used", "api_used INTEGER DEFAULT 0");
+      addCol("api_expires_at", "api_expires_at INTEGER DEFAULT 0");
+      addCol("token_prefix", "token_prefix TEXT DEFAULT ''");
+      addCol("api_key_enc", "api_key_enc TEXT DEFAULT ''");
+      addCol("password_reset_at", "password_reset_at INTEGER DEFAULT 0");
+      addCol("verified_at", "verified_at INTEGER DEFAULT 0");
+      addCol("last_seen", "last_seen INTEGER DEFAULT 0");
+      addCol("updated_at", "updated_at INTEGER DEFAULT 0");
       addCol("token_limit", "token_limit INTEGER DEFAULT 0");
       addCol("valid_days", "valid_days INTEGER DEFAULT 0");
       addCol("token_used", "token_used INTEGER DEFAULT 0");
       addCol("expires_at", "expires_at INTEGER DEFAULT 0");
+      addCol("enabled", "enabled INTEGER DEFAULT 1");
+      addCol("created_at", "created_at INTEGER DEFAULT 0");
+      // Backfill so an old row has a coherent account record.
+      MODELS_DB.prepare("UPDATE users SET status = 'active' WHERE status IS NULL OR status = ''").run();
+      MODELS_DB.prepare("UPDATE users SET source = 'admin' WHERE source IS NULL OR source = ''").run();
+      MODELS_DB.prepare("UPDATE users SET role = 'user' WHERE role IS NULL OR role = ''").run();
+      MODELS_DB.prepare("UPDATE users SET uuid = lower(hex(randomblob(16))) WHERE uuid IS NULL OR uuid = ''").run();
+      MODELS_DB.prepare("UPDATE users SET updated_at = created_at WHERE updated_at IS NULL OR updated_at = 0").run();
+      // api_key arrived after the first users table existed. Give every legacy
+      // row a unique, unusable sentinel, then add the unique index the boot
+      // seed's ON CONFLICT(api_key) needs. Never touches fresh DBs.
+      if (!hadApiKey) {
+        MODELS_DB.prepare(
+          "UPDATE users SET api_key = 'legacy:' || lower(hex(randomblob(16))) " +
+            "WHERE api_key IS NULL OR api_key = ''",
+        ).run();
+        MODELS_DB.prepare(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_api_key ON users(api_key)",
+        ).run();
+      }
+      // The index lives after the ALTER: an old table has no email column yet.
+      MODELS_DB.prepare(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email <> ''",
+      ).run();
+      MODELS_DB.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_users_status ON users(status)",
+      ).run();
     } catch (migErr) {
       log("WARN", "USERS_MIGRATE_FAIL", { error: migErr.message });
+    }
+    // Session migration: verified/last_seen/ip/device metadata for the
+    // "verify once, reuse the cookie" path.
+    try {
+      const scols = MODELS_DB.prepare("PRAGMA table_info(sessions)").all().map((c) => c.name);
+      const addSCol = (col, ddl) => {
+        if (!scols.includes(col)) {
+          MODELS_DB.prepare("ALTER TABLE sessions ADD COLUMN " + ddl).run();
+          scols.push(col);
+        }
+      };
+      addSCol("verified", "verified INTEGER DEFAULT 0");
+      addSCol("verified_at", "verified_at INTEGER DEFAULT 0");
+      addSCol("last_seen", "last_seen INTEGER DEFAULT 0");
+      addSCol("ip", "ip TEXT DEFAULT ''");
+      addSCol("user_agent", "user_agent TEXT DEFAULT ''");
+      addSCol("device_info", "device_info TEXT DEFAULT ''");
+    } catch (migErr) {
+      log("WARN", "SESSIONS_MIGRATE_FAIL", { error: migErr.message });
     }
     // Registry migrations: models can be toggled from the admin panel.
     //   enabled — admin on/off (sync upserts NEVER touch it, so the flag survives)
@@ -1342,6 +1531,7 @@ function initModelsDb(attempt) {
       CREATE TABLE IF NOT EXISTS request_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
+        req_id TEXT,
         path TEXT,
         session_id TEXT,
         editor TEXT,
@@ -1404,9 +1594,25 @@ function initModelsDb(attempt) {
         enabled INTEGER DEFAULT 1
       );
     `);
+    // Thin-session columns for session_log (client_id, conversation_id,
+    // working_dir, working_dir_id, last_active, transport). Idempotent, so an
+    // older DB gets them through ALTER on the next boot.
+    sessionLogStore.ensureSchema(MODELS_DB);
+    // Projects layer: one row per user project, path-bound to the browser
+    // execution session. Idempotent CREATE + indexes on every boot.
+    projectsStore.ensureSchema(MODELS_DB);
+    log("INFO", "PROJECT_ROUTES_MOUNTED", {
+      routes: ["GET /api/projects", "POST /api/projects", "DELETE /api/projects/:id"],
+      root: projectsStore.projectsRoot(),
+      projects: projectsStore.count(MODELS_DB),
+    });
     // P1-02 migration: existing DBs get the routing trace column too.
     {
       const rcols = MODELS_DB.prepare("PRAGMA table_info(request_log)").all().map((c) => c.name);
+      if (!rcols.includes("req_id")) {
+        // Correlation id: links a request_log row to its logs/zc.jsonl lines.
+        MODELS_DB.prepare("ALTER TABLE request_log ADD COLUMN req_id TEXT").run();
+      }
       if (!rcols.includes("upstream_provider")) {
         MODELS_DB.prepare("ALTER TABLE request_log ADD COLUMN upstream_provider TEXT").run();
       }
@@ -1424,6 +1630,11 @@ function initModelsDb(attempt) {
         }
       }
     }
+    // Index after the column exists: an existing DB gets req_id through the
+    // ALTER above, and CREATE INDEX on a missing column aborts the DDL batch.
+    MODELS_DB.exec(
+      "CREATE INDEX IF NOT EXISTS idx_request_log_req ON request_log(req_id)",
+    );
     log("INFO", "SQLITE_READY", { path: MODELS_DB_PATH });
     log("INFO", "DB_OK", {
       path: MODELS_DB_PATH,
@@ -1459,8 +1670,13 @@ function initModelsDb(attempt) {
 }
 
 // Upsert ALL PROVIDER_CONFIG models into the DB. Returns count.
-function syncModelsToDb() {
+function syncModelsToDb(options) {
   if (!MODELS_DB) return { ok: false, error: "sqlite unavailable" };
+  // Only providers whose live /models list was fetched in THIS pass may be
+  // written. options.only = those provider ids. Everything else keeps the
+  // rows SQLite already holds, so an unreachable or disabled provider can
+  // never seed phantom models from .env.
+  const only = Array.isArray(options && options.only) ? new Set(options.only) : null;
   const now = Date.now();
   try {
     const upsert = MODELS_DB.prepare(`
@@ -1474,9 +1690,15 @@ function syncModelsToDb() {
         updated_at = excluded.updated_at
     `);
     let count = 0;
+    const written = [];
     for (const [id, p] of Object.entries(PROVIDER_CONFIG)) {
+      if (only && !only.has(id)) continue;
       if (p.enabled === false) continue;
-      if (p.models.length === 0) continue;
+      if (p.models.length === 0) {
+        // Reachable provider with an empty live list: prune its rows below.
+        written.push(id);
+        continue;
+      }
       for (const m of p.models) {
         upsert.run(
           id,
@@ -1489,6 +1711,7 @@ function syncModelsToDb() {
         );
         count++;
       }
+      written.push(id);
     }
     // Provider registry mirror: every configured provider gets a row so a
     // restart, the admin panel or an offline audit sees the same registry the
@@ -1561,11 +1784,20 @@ function syncModelsToDb() {
     } catch (e) {
       log("WARN", "PROVIDER_DB_SYNC_FAIL", { error: e.message });
     }
-    // Remove stale rows (models no longer present after this sync)
-    // pinned=1 rows are remote-registry seeds — they survive across syncs
-    MODELS_DB.prepare("DELETE FROM models WHERE updated_at < ? AND COALESCE(pinned,0) = 0").run(now);
-    log("INFO", "MODELS_DB_SYNCED", { count, path: MODELS_DB_PATH });
-    return { ok: true, synced: count };
+    // Remove stale rows ONLY for the providers whose live list was just read.
+    // Their rows that were not upserted above are gone upstream, so they are
+    // deleted — that is the "if it is not there anymore, remove it" rule.
+    // Providers that failed to fetch never reach this list, so their stored
+    // rows survive a network error. pinned=1 rows are remote-registry seeds.
+    if (written.length) {
+      const placeholders = written.map(() => "?").join(",");
+      MODELS_DB.prepare(
+        "DELETE FROM models WHERE provider IN (" + placeholders + ") " +
+          "AND updated_at < ? AND COALESCE(pinned,0) = 0",
+      ).run(...written, now);
+    }
+    log("INFO", "MODELS_DB_SYNCED", { count, providers: written.length, path: MODELS_DB_PATH });
+    return { ok: true, synced: count, providers: written.length };
   } catch (e) {
     log("WARN", "MODELS_DB_SYNC_FAIL", { error: e.message });
     return { ok: false, error: e.message };
@@ -1640,7 +1872,14 @@ function syncEnvModelsToDb() {
   // falls back to env.
   loadProvidersFromDb();
   normalizeProviderPriorities("envSync");
-  const db = syncModelsToDb();
+  // Env vars configure connectors, they are not a model catalog. The models
+  // table is written only from a provider's live /models response, so this
+  // keeps the DB honest when a provider is offline or has no env at all.
+  const db = {
+    ok: false,
+    skipped: true,
+    reason: "env models are not stored; run a live sync",
+  };
   refreshFreeModels();
   log("INFO", "ENV_MODELS_SYNCED", {
     before,
@@ -1981,6 +2220,7 @@ function providerSummary(id, p) {
     lastSuccessAt: snap.lastSuccessAt,
     lastFailureAt: snap.lastFailureAt,
     source: p.source || "env",
+    builtin: Boolean(providerDefaults.BUILTINS[id]),
     hasKey: !!keyState.key,
     keySource: keyState.source,
     requiresKey: providerRequiresKey(p),
@@ -2332,7 +2572,9 @@ async function saveProviderFromAdmin(rawBody) {
 
   normalizeProviderPriorities("providerSave");
   persistProviderDisabled();
-  syncModelsToDb();
+  // The admin typed this provider's model list, so its rows are authoritative
+  // for this provider only; other providers' stored rows are untouched.
+  syncModelsToDb({ only: [id] });
   refreshFreeModels();
   log("INFO", "ADMIN_PROVIDER_SAVE", {
     id,
@@ -2422,7 +2664,7 @@ async function testProviderFromAdmin(rawBody) {
         error: e.message,
       });
     }
-    syncModelsToDb();
+    syncModelsToDb({ only: id ? [id] : [] });
     refreshFreeModels();
   }
   log("INFO", "ADMIN_PROVIDER_TEST", {
@@ -2465,6 +2707,7 @@ async function syncProvidersFromAdmin(rawBody) {
         .map(([id]) => id);
   const results = {};
   let changed = 0;
+  const written = [];
   for (const id of ids) {
     const p = PROVIDER_CONFIG[id];
     if (!p) {
@@ -2489,7 +2732,7 @@ async function syncProvidersFromAdmin(rawBody) {
     const envModels = Array.isArray(p.envModels) ? p.envModels : [];
     p.models = providerModels.reconcileModels(p.models, live, {
       envModels,
-      strict: false,
+      strict: p.custom === true,
     });
     const after = p.models.map((m) => getApiModelName(m));
     const added = after.filter((name) => !before.includes(name));
@@ -2499,12 +2742,16 @@ async function syncProvidersFromAdmin(rawBody) {
       "UPDATE providers SET models = ?, updated_at = ? WHERE id = ? AND source = 'db'",
     ).run(serializeModelList(p.models), now, id);
     // Drop stale mirror rows so the models table and the live list agree.
+    // The models table keys on `name` (which may be an alias), not api_model,
+    // so prune against the stored names — pruning by api name deleted every
+    // aliased row on each sync.
     try {
-      if (after.length) {
-        const placeholders = after.map(() => "?").join(",");
+      const keepNames = p.models.map((m) => getModelName(m)).filter(Boolean);
+      if (keepNames.length) {
+        const placeholders = keepNames.map(() => "?").join(",");
         MODELS_DB.prepare(
           "DELETE FROM models WHERE provider = ? AND name NOT IN (" + placeholders + ")",
-        ).run(id, ...after);
+        ).run(id, ...keepNames);
       } else {
         MODELS_DB.prepare("DELETE FROM models WHERE provider = ?").run(id);
       }
@@ -2515,6 +2762,7 @@ async function syncProvidersFromAdmin(rawBody) {
       });
     }
     changed += added.length + removed.length;
+    written.push(id);
     results[id] = {
       ok: true,
       fetched: live.length,
@@ -2523,7 +2771,7 @@ async function syncProvidersFromAdmin(rawBody) {
       total: p.models.length,
     };
   }
-  const db = syncModelsToDb();
+  const db = syncModelsToDb({ only: written });
   refreshFreeModels();
   log("INFO", "ADMIN_PROVIDER_SYNC", {
     providers: Object.keys(results).length,
@@ -2563,7 +2811,7 @@ function deleteProviderFromAdmin(rawId) {
       },
     };
   }
-  if (["opencode", "groq", "gemini", "ollama"].includes(id)) {
+  if (providerDefaults.BUILTINS[id]) {
     return {
       status: 400,
       payload: {
@@ -2624,14 +2872,10 @@ function fetchProviderModels(providerId, p) {
       return resolve({ ok: false, error: "no baseUrl" });
     }
 
-    // Native Ollama discovery lives at /api/tags, not /models. Delegate to
-    // the adapter so local and cloud use one official endpoint instead of a
-    // guessed OpenAI-shaped URL.
-    if (
-      !p.socketPath &&
-      (providerId === "ollama" || providerId === "ollama_cloud") &&
-      p.dialect !== "openai"
-    ) {
+    // Native Ollama discovery lives at /api/tags, not /models. The dialect
+    // decides this, not a provider id: any provider configured for the
+    // native dialect gets the official discovery endpoint.
+    if (!p.socketPath && String(p.dialect || "").toLowerCase() === "ollama") {
       return resolve(
         providerRegistry.listModels({
           id: providerId,
@@ -2764,6 +3008,9 @@ function fetchProviderModels(providerId, p) {
 // live API models are appended as plain names (name == apiModel).
 async function runNormalizerSync() {
   const results = {};
+  // Providers whose live /models answer was read in this pass. Only these may
+  // have rows written or pruned; an offline provider keeps its stored rows.
+  const liveIds = [];
   for (const [id, p] of Object.entries(PROVIDER_CONFIG)) {
     if (p.enabled === false) {
       results[id] = { ok: false, skipped: true, reason: "admin-disabled" };
@@ -2785,13 +3032,13 @@ async function runNormalizerSync() {
       continue;
     }
     const fetched = await fetchProviderModels(id, p);
-    const envModels = Array.isArray(p.envModels) ? p.envModels : [];
     if (fetched.ok && fetched.models.length === 0 && p.dynamicModels) {
       // A reachable dynamic server that reports no models (bridge with no
       // upstream) must not keep stale rows alive: the user asked for "if it
-      // is not there, it is not there", not a phantom model. An explicit env
-      // list is still a user promise and stays.
-      p.models = envModels.length ? envModels.slice() : [];
+      // is not there, it is not there", not a phantom model. Env lists are
+      // configuration only and never resurrect a model here.
+      p.models = [];
+      liveIds.push(id);
       results[id] = {
         ok: true,
         fetched: 0,
@@ -2802,27 +3049,31 @@ async function runNormalizerSync() {
       continue;
     }
     if (fetched.ok && fetched.models.length > 0) {
-      // Env-declared rows survive a partial live list. A custom provider's
-      // env list is strict; a built-in provider may append new live models.
+      // Existing names survive (display aliases are not replaced); new live
+      // models are appended; models the provider no longer reports are
+      // dropped from the in-memory list and pruned from the DB below.
       const before = new Set(p.models.map((m) => getModelName(m)));
       p.models = providerModels.reconcileModels(p.models, fetched.models, {
-        envModels,
+        envModels: p.envModels,
         strict: p.custom === true,
       });
+      const after = new Set(p.models.map((m) => getModelName(m)));
       const added = p.models.filter((m) => !before.has(getModelName(m))).length;
+      const removed = [...before].filter((name) => !after.has(name)).length;
+      liveIds.push(id);
       results[id] = {
         ok: true,
         fetched: fetched.models.length,
         added,
+        removed,
         total: p.models.length,
-        env_kept: envModels.length,
       };
     } else {
       results[id] = { ok: false, error: fetched.error || "no models" };
     }
   }
   normalizeProviderPriorities("normalizerSync");
-  const db = syncModelsToDb();
+  const db = syncModelsToDb({ only: liveIds });
   refreshFreeModels();
   return { results, db };
 }
@@ -2833,18 +3084,19 @@ async function runNormalizerSync() {
 // list follows reality without a restart and without API cost.
 async function refreshDynamicProviders() {
   let changed = false;
+  const written = [];
   for (const [id, p] of Object.entries(PROVIDER_CONFIG)) {
     if (!p.dynamicModels || p.enabled === false) continue;
     const fetched = await fetchProviderModels(id, p);
     if (!fetched.ok) continue;
     const live = fetched.models.filter(Boolean);
-    const envModels = Array.isArray(p.envModels) ? p.envModels : [];
-    // A dynamic server can return a partial list while it is still loading.
-    // Keep the env rows first and append only genuinely new live models.
-    const merged =
-      p.custom === true && envModels.length > 0
-        ? envModels.slice()
-        : providerModels.mergeDynamicModels(live, envModels);
+    // Live response is the catalog: existing display names survive, vanished
+    // non-env models are dropped, new ones are appended. Env rows are a user
+    // promise and stay first; a custom provider's env list is strict.
+    const merged = providerModels.reconcileModels(p.models, live, {
+      envModels: p.envModels,
+      strict: p.custom === true,
+    });
     const current = p.models.map((m) => getApiModelName(m));
     if (
       JSON.stringify(merged.map((m) => getApiModelName(m))) ===
@@ -2853,6 +3105,7 @@ async function refreshDynamicProviders() {
       continue;
     }
     p.models = merged;
+    written.push(id);
     changed = true;
     log("INFO", "DYNAMIC_MODELS_REFRESHED", {
       provider: id,
@@ -2861,7 +3114,7 @@ async function refreshDynamicProviders() {
     });
   }
   if (changed) {
-    syncModelsToDb();
+    syncModelsToDb({ only: written });
     refreshFreeModels();
   }
   return changed;
@@ -2886,6 +3139,10 @@ function refreshFreeModels() {
   FREE_MODELS = Object.values(PROVIDER_CONFIG)
     .filter((p) => p.enabled !== false && p.models.length > 0)
     .flatMap((p) => p.models.map(getModelName));
+  _agentModelCache.clear();
+}
+
+function clearAgentModelCache() {
   _agentModelCache.clear();
 }
 
@@ -2938,10 +3195,39 @@ function usableAgentModel(agent) {
   const configured = String(agent.model || "").trim();
   const key = agent.id + "|" + configured;
   if (_agentModelCache.has(key)) return _agentModelCache.get(key);
+  const candidates = liveModelCandidates();
+  // A Smart Route group is a real routing target even though it is not in the
+  // provider catalog. Keep the exact group the operator mapped, including
+  // non-default "auto:<id>" ids; otherwise every agent would silently fall
+  // back to the default group.
+  const configuredSmart =
+    configured &&
+    smartRoute.isSmartRouteModel(configured) &&
+    smartRoute.getGroup(MODELS_DB, configured);
+  if (configuredSmart) {
+    _agentModelCache.set(key, configured);
+    return configured;
+  }
+  // An agent model is a preference. When neither the configured model nor the
+  // AGENT_MODEL override is in the live catalog, the admin's default Smart
+  // Route group is the intended fallback: it fans out across the models the
+  // operator actually selected instead of an arbitrary first live model.
+  const configuredLive = configured && candidates.includes(configured);
+  const envLive =
+    process.env.AGENT_MODEL && candidates.includes(process.env.AGENT_MODEL);
+  if (!configuredLive && !envLive && smartRoute.hasDefault(MODELS_DB)) {
+    _agentModelCache.set(key, smartRoute.SMART_ROUTE_MODEL);
+    log("WARN", "AGENT_MODEL_AUTO_GROUP", {
+      agent: agent.id,
+      from: configured || "(none)",
+      to: smartRoute.SMART_ROUTE_MODEL,
+    });
+    return smartRoute.SMART_ROUTE_MODEL;
+  }
   const usable = chooseUsableModel(
     configured,
     process.env.AGENT_MODEL,
-    liveModelCandidates(),
+    candidates,
   );
   if (usable && usable !== configured) {
     log("WARN", "AGENT_MODEL_FALLBACK", {
@@ -2984,6 +3270,30 @@ function getAllModels() {
         });
       }
     }
+  }
+  // Smart Route groups are real selectable models, not a separate UI-only
+  // concept. The canonical id carries the group id; the default group also
+  // keeps the "auto" alias. Consumers that need the exact request id use
+  // modelId, while model stays the human-facing name.
+  try {
+    for (const entry of smartRoute.modelEntries(MODELS_DB)) {
+      list.push({
+        model: entry.id,
+        modelId: entry.canonical,
+        apiModel: entry.canonical,
+        provider: "smart-route",
+        providerName: "Smart Route",
+        providerType: "smart-route",
+        type: "chat",
+        enabled: entry.group.enabled,
+        virtual: true,
+        groupId: entry.group.id,
+        groupName: entry.group.name,
+        modelCount: entry.group.models.length,
+      });
+    }
+  } catch (_) {
+    /* no group table yet */
   }
   return list;
 }
@@ -3093,7 +3403,7 @@ function resolveProvider(model, exactOnly) {
   model = applyModelAlias(model); // public alias -> canonical id
 
   const allNames = new Map();
-  // Sort by priority (lower number = higher priority) so OpenCode (priority:1) wins over Groq (priority:2)
+  // Sort by priority (lower number = higher priority); no provider is special.
   const sortedProviders = Object.entries(PROVIDER_CONFIG).sort(
     ([, a], [, b]) => providerPriority(a) - providerPriority(b),
   );
@@ -3207,6 +3517,31 @@ function resolveAllProviders(model, options) {
 }
 
 // ─── Find next HEALTHY provider in priority order for fallback ─
+// ─── Smart Route attempts ─────────────────────────────────────
+// A group is an ordered list of provider/model selections. Each entry is
+// resolved against the live catalog, so a selection whose provider is
+// disabled, keyless or inside a failure cooldown is skipped instead of
+// producing a dead attempt. Order is click order, not priority order.
+function buildSmartRouteAttempts(group) {
+  const attempts = [];
+  if (!group || !Array.isArray(group.models)) return attempts;
+  for (const entry of group.models) {
+    const matches = resolveAllProviders(entry.model).filter(
+      (candidate) => candidate.providerId === entry.provider,
+    );
+    for (const candidate of matches) {
+      if (PROVIDER_CONFIG[candidate.providerId]?.enabled === false) continue;
+      if (!providerKeyState(candidate.providerId, candidate.config).ok) continue;
+      attempts.push({
+        model: entry.model,
+        candidate,
+        providerId: candidate.providerId,
+      });
+    }
+  }
+  return attempts;
+}
+
 // If current provider fails, try the next provider
 // Skips providers that are unhealthy (consecutive failures) or rate-limited
 function findNextProvider(model, currentProviderId) {
@@ -4151,27 +4486,50 @@ function mcpSocketIdentity(req) {
   return (socket && MCP_SOCKET_IDENTITY.get(socket)) || {};
 }
 
-function requestActor(req) {
+// A tools/list can arrive on a fresh socket that never ran initialize. MCP
+// carries the session id on every call, so the client row minted at initialize
+// is the second truthful identity source after headers/UA.
+function mcpSessionIdentity(req) {
   const h = (req && req.headers) || {};
-  const cached = mcpSocketIdentity(req);
-  const agent =
-    h["x-agent-id"] ||
-    h["x-mcp-agent"] ||
-    cached.agent ||
-    h["x-mcp-client-name"] ||
-    h["x-client-name"] ||
-    "";
-  const client =
-    h["x-mcp-client-name"] ||
-    h["x-client-name"] ||
-    cached.client ||
-    "";
+  const sid = String(
+    h["mcp-session-id"] || h["x-mcp-session-id"] || h["x-session-id"] || "",
+  ).trim();
+  if (!sid) return null;
+  for (const client of mcpClients.values()) {
+    if (!client) continue;
+    if (client.session_id === sid) return client;
+  }
+  return null;
+}
+
+function requestActor(req) {
+  // Identity comes from the client's own declare/UA, never from the working
+  // directory. A path-like cached value is rejected inside the module.
+  const socketIdentity = mcpSocketIdentity(req);
+  const sessionClient = socketIdentity.client ? null : mcpSessionIdentity(req);
+  const cached = Object.assign(
+    {},
+    sessionClient
+      ? {
+          client: sessionClient.client_id || sessionClient.name,
+          agent: sessionClient.agent,
+          user_agent: sessionClient.user_agent,
+        }
+      : {},
+    socketIdentity,
+  );
+  const identity = mcpIdentity.actorFields(req, {
+    cached,
+    workspaces: [CHECKOUT_ROOT, mcpWorkingDir],
+  });
   return {
     from: socketAddress(req) || "unknown",
     origin: requestOrigin(req),
-    client: String(client || "").slice(0, 160),
-    agent: String(agent || "").slice(0, 160),
-    user_agent: String(h["user-agent"] || "").slice(0, 160),
+    client: identity.client,
+    client_id: identity.client_id,
+    client_source: identity.client_source,
+    agent: identity.agent,
+    user_agent: identity.user_agent,
   };
 }
 
@@ -4601,7 +4959,7 @@ async function ensureModelsRegistry() {
 // SESSION_TTL_MS is already declared at the top (line ~147); reused here.
 
 function sha256Hex(str) {
-  return crypto.createHash("sha256").update(String(str)).digest("hex");
+  return usersAuth.sha256Hex(str);
 }
 
 function seedAdminUser() {
@@ -4609,15 +4967,46 @@ function seedAdminUser() {
   const name = process.env.ADMIN_USER || "admin";
   const apiKey = process.env.ADMIN_API_KEY || "";
   if (!apiKey) return { ok: true, note: "ADMIN_API_KEY not set — no seed" };
+  const now = Date.now();
+  const hash = usersAuth.hashApiKey(apiKey);
   try {
-    const hash = sha256Hex(apiKey);
     MODELS_DB.prepare(
-      `INSERT INTO users (name, api_key, enabled, token_limit, valid_days, token_used, expires_at, created_at)
-       VALUES (?, ?, 1, 0, 0, 0, 0, ?)
-       ON CONFLICT(api_key) DO UPDATE SET name = excluded.name, enabled = 1`,
-    ).run(name, hash, Date.now());
-    log("INFO", "ADMIN_USER_SEEDED", { name });
-    return { ok: true };
+      `INSERT INTO users
+         (name, email, role, is_admin, status, source, uuid, api_key, api_key_enc, api_limit,
+          api_used, api_expires_at, token_prefix, enabled, token_limit,
+          valid_days, token_used, expires_at, created_at, updated_at)
+       VALUES (?, '', 'admin', 1, 'active', 'admin', ?, ?, ?, 0, 0, 0, ?, 1, 0, 0, 0, 0, ?, ?)
+       ON CONFLICT(api_key) DO UPDATE SET
+         name = excluded.name,
+         role = 'admin',
+         is_admin = 1,
+         status = 'active',
+         source = 'admin',
+         token_prefix = excluded.token_prefix,
+         api_key_enc = excluded.api_key_enc,
+         enabled = 1,
+         updated_at = excluded.updated_at`,
+    ).run(
+      name,
+      usersAuth.generateUuid(),
+      hash,
+      usersAuth.encryptSecret(apiKey),
+      String(apiKey).slice(0, 12) + "…",
+      now,
+      now,
+    );
+    // "user id same" rule: ADMIN_USER_ID names the admin identity.
+    const adminId = parseInt(process.env.ADMIN_USER_ID, 10);
+    if (Number.isFinite(adminId) && adminId > 0) {
+      MODELS_DB.prepare(
+        "UPDATE users SET role = 'admin', is_admin = 1, status = 'active', enabled = 1 WHERE id = ?",
+      ).run(adminId);
+    }
+    MODELS_DB.prepare(
+      "UPDATE users SET is_admin = 1 WHERE role = 'admin' AND (is_admin IS NULL OR is_admin = 0)",
+    ).run();
+    log("INFO", "ADMIN_USER_SEEDED", { name, unlimited: true });
+    return { ok: true, admin: true };
   } catch (e) {
     log("WARN", "ADMIN_USER_SEED_FAIL", { error: e.message });
     return { ok: false, error: e.message };
@@ -4625,108 +5014,166 @@ function seedAdminUser() {
 }
 
 // ─── UI-1: user limit helpers ───────────────────────────────
-// token_limit: 0 = unlimited, else max token units (requests/tokens).
-// valid_days:  0 = unlimited, else days from created_at (or expires_at if set).
+// Admin: always unlimited. User: api_limit/token_limit 0 = unlimited,
+// api_expires_at/expires_at 0 = unlimited, status must be active.
 // Returns {ok:true, user} if within limits, else {ok:false, reason, code}.
 function checkUserLimits(user) {
   if (!user) return { ok: false, reason: "user not found", code: 404 };
-  if (user.enabled !== undefined && user.enabled !== 1) {
-    return { ok: false, reason: "user disabled", code: 403 };
+  const limits = usersAuth.effectiveLimits(user);
+  if (limits.admin) {
+    return { ok: true, user, admin: true, unlimited: true, used: 0, limit: 0, expires_at: 0 };
   }
-  // Expiry from valid_days (computed at creation) OR explicit expires_at.
-  const created = user.created_at || Date.now();
-  const baseExpiry = user.expires_at && user.expires_at > 0 ? user.expires_at : 0;
-  const dayExpiry = user.valid_days && user.valid_days > 0 ? created + user.valid_days * 86400000 : 0;
-  const effectiveExpiry = baseExpiry > 0 ? baseExpiry : dayExpiry;
-  if (effectiveExpiry > 0 && Date.now() > effectiveExpiry) {
-    return { ok: false, reason: "user key expired", code: 403, expires_at: effectiveExpiry };
+  if (!usersAuth.isActive(user)) {
+    return {
+      ok: false,
+      reason: String(user.status || "").toLowerCase() === "inactive"
+        ? "user pending admin approval"
+        : "user disabled",
+      code: 403,
+    };
   }
-  const used = user.token_used || 0;
-  const limit = user.token_limit || 0;
-  if (limit > 0 && used >= limit) {
-    return { ok: false, reason: "token limit reached", code: 429, used, limit };
+  if (limits.expires_at > 0 && Date.now() > limits.expires_at) {
+    return { ok: false, reason: "user key expired", code: 403, expires_at: limits.expires_at };
   }
-  return { ok: true, user, used, limit, expires_at: effectiveExpiry };
+  if (limits.limit > 0 && limits.used >= limits.limit) {
+    return { ok: false, reason: "api limit reached", code: 429, used: limits.used, limit: limits.limit };
+  }
+  return { ok: true, user, used: limits.used, limit: limits.limit, unlimited: limits.unlimited, expires_at: limits.expires_at };
 }
 
-// Increment a user's token_used counter by one unit.
+// Increment a user's usage counters by one unit.
 function bumpUserUsage(userId) {
   if (!MODELS_DB || !userId) return;
   try {
-    MODELS_DB.prepare("UPDATE users SET token_used = token_used + 1 WHERE id = ?").run(userId);
+    MODELS_DB.prepare(
+      "UPDATE users SET api_used = COALESCE(api_used, 0) + 1, token_used = COALESCE(token_used, 0) + 1, last_seen = ? WHERE id = ?",
+    ).run(Date.now(), userId);
   } catch (e) {
     log("WARN", "USER_USAGE_BUMP_FAIL", { error: e.message });
   }
 }
 
-// authFromRequest: returns {ok:true,user} | {ok:false,reason} | {ok:null} (no auth sent)
+function userRowById(id) {
+  if (!MODELS_DB || !id) return null;
+  return MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id) || null;
+}
+
+function userRowByApiKey(rawKey) {
+  const key = String(rawKey || "").trim();
+  if (!key) return null;
+  return MODELS_DB.prepare("SELECT * FROM users WHERE api_key = ?").get(usersAuth.hashApiKey(key)) || null;
+}
+
+function publicBaseUrl() {
+  return (DOMAIN_CFG.appUrl || "http://localhost:" + PORT).replace(/\/+$/, "");
+}
+
+// Issue a verified session and mark it in both sessions and users. The cookie
+// carries the token; the DB stores its sha256 so a DB dump cannot be replayed.
+function issueUserSession(user, req) {
+  const token = usersAuth.generateSessionToken();
+  const sid = "s_" + crypto.randomBytes(8).toString("hex");
+  const now = Date.now();
+  const expires = now + SESSION_TTL_MS;
+  const ip = usersAuth.clientIp(req);
+  const ua = String((req && req.headers && req.headers["user-agent"]) || "").slice(0, 512);
+  const device = usersAuth.deviceInfo(req);
+  MODELS_DB.prepare(
+    `INSERT INTO sessions
+       (id, user_id, token, created_at, expires_at, verified, verified_at, last_seen, ip, user_agent, device_info)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+  ).run(sid, user.id, token, now, expires, now, now, ip, ua, device);
+  MODELS_DB.prepare(
+    `UPDATE users SET session_cookie = ?, last_ip = ?, device_info = ?,
+       verified_at = COALESCE(NULLIF(verified_at, 0), ?), last_seen = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(usersAuth.sha256Hex(token), ip, device, now, now, now, user.id);
+  return { token, sid, expires };
+}
+
+// Record the device behind an authenticated API call. A Bearer key on
+// /v1/chat/completions is not a browser session, so the user row keeps the
+// last IP/device snapshot that the admin Metrics page shows.
+function touchUserAccess(user, req) {
+  if (!MODELS_DB || !user || !user.id) return;
+  try {
+    MODELS_DB.prepare(
+      "UPDATE users SET last_ip = ?, device_info = ?, last_seen = ? WHERE id = ?",
+    ).run(
+      usersAuth.clientIp(req),
+      usersAuth.deviceInfo(req),
+      Date.now(),
+      user.id,
+    );
+  } catch (e) {
+    log("WARN", "USER_ACCESS_TOUCH_FAIL", { error: e.message });
+  }
+}
+
+// Revoke one session or every session for a user, and clear the cookie hash.
+function revokeUserSessions(userId, sessionId) {
+  if (!MODELS_DB || !userId) return 0;
+  let removed = 0;
+  try {
+    const result = sessionId
+      ? MODELS_DB.prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?").run(sessionId, userId)
+      : MODELS_DB.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+    removed = Number(result.changes || 0);
+    MODELS_DB.prepare("UPDATE users SET session_cookie = '', updated_at = ? WHERE id = ?").run(
+      Date.now(),
+      userId,
+    );
+  } catch (e) {
+    log("WARN", "USER_SESSION_REVOKE_FAIL", { error: e.message });
+  }
+  return removed;
+}
+
+// authFromRequest: returns {ok:true,user} | {ok:false,reason} | {ok:null}.
+// Sources, in order: Bearer session token, session cookie, x-api-key,
+// Bearer API key. A verified session is reused without re-authentication.
 function authFromRequest(req) {
   if (!MODELS_DB) return { ok: null };
-  const bearer = req.headers["authorization"] || "";
-  const apiKey = req.headers["x-api-key"] || "";
-  // UI-1: load the full user row (id, name, enabled, limits) so
-  // checkUserLimits() can enforce token quota / expiry correctly.
-  const USER_FIELDS =
-    "id, name, enabled, token_limit, valid_days, token_used, expires_at, created_at";
-  // OpenAI-compatible clients send `Authorization: Bearer <api_key>`. The
-  // same users.api_key hash that backs `x-api-key` must work there too.
-  // Session tokens are checked first, so existing clients keep their path.
-  const userFromApiKey = function (rawKey) {
-    const key = String(rawKey || "").trim();
-    if (!key) return null;
-    return MODELS_DB.prepare(
-      `SELECT ${USER_FIELDS} FROM users WHERE api_key = ?`,
-    ).get(sha256Hex(key)) || null;
-  };
-  if (bearer.startsWith("Bearer ")) {
-    const token = bearer.slice(7).trim();
+  const bearer = String(req.headers["authorization"] || "");
+  const apiKey = String(req.headers["x-api-key"] || "");
+  const sessionToken = bearer.startsWith("Bearer ")
+    ? bearer.slice(7).trim()
+    : usersAuth.sessionTokenFromRequest(req);
+  if (sessionToken) {
     const sess = MODELS_DB.prepare(
-      `SELECT s.user_id, s.expires_at AS sess_expires_at, u.id, u.name, u.enabled,
-              u.token_limit, u.valid_days, u.token_used, u.expires_at, u.created_at
-       FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
-    ).get(token);
-    if (!sess) {
-      const user = userFromApiKey(token);
-      if (!user) return { ok: false, reason: "invalid session token" };
-      if (user.enabled !== 1) return { ok: false, reason: "user disabled" };
-      return { ok: true, user: user };
+      "SELECT id, user_id, expires_at, verified FROM sessions WHERE token = ?",
+    ).get(sessionToken);
+    if (sess) {
+      if (sess.expires_at < Date.now()) {
+        MODELS_DB.prepare("DELETE FROM sessions WHERE token = ?").run(sessionToken);
+        return { ok: false, reason: "session expired" };
+      }
+      const user = userRowById(sess.user_id);
+      if (!user) return { ok: false, reason: "session user missing" };
+      if (!usersAuth.isActive(user)) {
+        return { ok: false, reason: "user pending admin approval" };
+      }
+      const now = Date.now();
+      MODELS_DB.prepare(
+        "UPDATE sessions SET last_seen = ?, verified = 1, verified_at = COALESCE(NULLIF(verified_at, 0), ?) WHERE id = ?",
+      ).run(now, now, sess.id);
+      MODELS_DB.prepare(
+        "UPDATE users SET last_seen = ?, verified_at = COALESCE(NULLIF(verified_at, 0), ?) WHERE id = ?",
+      ).run(now, now, user.id);
+      return { ok: true, user: user, session: { id: sess.id, verified: true } };
     }
-    if (sess.enabled !== 1) return { ok: false, reason: "user disabled" };
-    if (sess.sess_expires_at < Date.now()) {
-      MODELS_DB.prepare("DELETE FROM sessions WHERE token = ?").run(token);
-      return { ok: false, reason: "session expired" };
+    const byKey = userRowByApiKey(sessionToken);
+    if (byKey) {
+      if (!usersAuth.isActive(byKey)) return { ok: false, reason: "user pending admin approval" };
+      return { ok: true, user: byKey };
     }
-    return {
-      ok: true,
-      user: {
-        id: sess.user_id,
-        name: sess.name,
-        enabled: sess.enabled,
-        token_limit: sess.token_limit,
-        valid_days: sess.valid_days,
-        token_used: sess.token_used,
-        expires_at: sess.expires_at,
-        created_at: sess.created_at,
-      },
-    };
+    if (bearer.startsWith("Bearer ")) return { ok: false, reason: "invalid session token" };
   }
   if (apiKey) {
-    const user = userFromApiKey(apiKey);
+    const user = userRowByApiKey(apiKey);
     if (!user) return { ok: false, reason: "invalid api key" };
-    if (user.enabled !== 1) return { ok: false, reason: "user disabled" };
-    return {
-      ok: true,
-      user: {
-        id: user.id,
-        name: user.name,
-        enabled: user.enabled,
-        token_limit: user.token_limit,
-        valid_days: user.valid_days,
-        token_used: user.token_used,
-        expires_at: user.expires_at,
-        created_at: user.created_at,
-      },
-    };
+    if (!usersAuth.isActive(user)) return { ok: false, reason: "user pending admin approval" };
+    return { ok: true, user: user };
   }
   return { ok: null };
 }
@@ -5822,6 +6269,7 @@ const {
   updateSession,
   flushAllSessions,
 } = sessionRegistry;
+const sessionLogStore = require("./lib/session-log-store.js");
 
 // ─── CLIENT LIST PERSISTENCE ─────────────────────────────
 // v3.2.1 — buffered: in-memory cache + ~1s debounced flush + MAX cap.
@@ -5829,6 +6277,13 @@ const {
 // event loop on every MCP ping / initialize.)
 const CLIENTS_FLUSH_MS = parseInt(process.env.CLIENTS_FLUSH_MS || "1000", 10);
 const MAX_SAVED_CLIENTS = parseInt(process.env.MAX_SAVED_CLIENTS || "500", 10);
+// A persisted client row older than this is dead history. Without this cutoff
+// the next saveClient()/writeClients() rebuilds mcpClients from the file and
+// resurrects a client that has not been seen for hours.
+const MCP_CLIENT_STALE_MS = parseInt(
+  process.env.MCP_CLIENT_STALE_MS || String(12 * 60 * 60 * 1000),
+  10,
+);
 let clientsCache = null; // null = not loaded from disk yet
 let clientsDirty = false;
 let clientsFlushTimer = null;
@@ -5839,7 +6294,25 @@ function readClients() {
   if (fs.existsSync(CLIENTS_FILE)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(CLIENTS_FILE, "utf8"));
-      if (Array.isArray(parsed)) clientsCache = parsed;
+      if (Array.isArray(parsed)) {
+        // Drop dead rows before they can be promoted back into mcpClients.
+        const cutoff = Date.now() - MCP_CLIENT_STALE_MS;
+        const kept = parsed.filter((c) => {
+          if (!c || typeof c !== "object") return false;
+          const last = Date.parse(c.last_seen || c.connected_at || "");
+          return Number.isFinite(last) && last >= cutoff;
+        });
+        clientsCache = kept;
+        if (kept.length !== parsed.length) {
+          log("INFO", "CLIENTS_PRUNED", {
+            removed: parsed.length - kept.length,
+            kept: kept.length,
+            stale_ms: MCP_CLIENT_STALE_MS,
+          });
+          clientsDirty = true;
+          scheduleClientsFlush();
+        }
+      }
     } catch (e) {
       log("WARN", "READ_CLIENTS_FAILED", { error: e.message });
     }
@@ -6067,17 +6540,7 @@ function initCache() {
 // PROVIDER_CONFIG uses { name: "model-pro", apiModel: "nemotron-3-ultra-free" }
 // name = zombie name (visible to agent), apiModel = original (used only for API calls)
 
-// Provider name masking — hides original provider name, shows "ZombieCoder"
-const PROVIDER_MASK_MAP = {
-  OpenCode: "ZombieCoder",
-  Groq: "ZombieCoder",
-  Gemini: "ZombieCoder",
-  "OpenCode (ZEN)": "ZombieCoder",
-  "CF_PROVIDER": "ZombieCoder",
-  "OLLAMA": "ZombieCoder",
-  CUSTOM: "ZombieCoder",
-  Unknown: "ZombieCoder",
-};
+// Provider names are masked uniformly; no vendor has its own label.
 // Model name masking — resolves zombie name from original model name
 function maskModelName(realModelName) {
   for (const p of Object.values(PROVIDER_CONFIG)) {
@@ -6165,6 +6628,69 @@ function callModelStream(
         errorCode: "no_model",
         model: "",
       });
+      return;
+    }
+    // ─── Smart Route fan-out ───────────────────────────────
+    // "auto" / "auto:<id>" is the same virtual model on the streaming path:
+    // walk the group in click order and stream from the first model/provider
+    // that answers. Once a chunk has reached the client the stream is
+    // committed, so a later failure is reported, never silently swapped.
+    if (!providerOverride && smartRoute.isSmartRouteModel(model)) {
+      const group = smartRoute.getGroup(MODELS_DB, model);
+      const attempts = buildSmartRouteAttempts(group);
+      if (!attempts.length) {
+        resolve({
+          success: false,
+          error:
+            `Smart Route "${model}" has no reachable model. ` +
+            `Select at least one enabled model with a valid provider key in Admin -> Routing.`,
+          errorCode: "smart_route_unavailable",
+          model,
+        });
+        return;
+      }
+      (async () => {
+        let last = null;
+        for (const attempt of attempts) {
+          let emitted = false;
+          const watch = onChunk
+            ? function (delta, chunk) {
+                emitted = true;
+                onChunk(delta, chunk);
+              }
+            : null;
+          const result = await callModelStream(
+            attempt.model,
+            messages,
+            temperature,
+            watch,
+            tools,
+            tool_choice,
+            _retryCount,
+            { providerId: attempt.providerId, config: attempt.candidate.config },
+          );
+          if (result && result.success) {
+            resolve(result);
+            return;
+          }
+          last = result;
+          log("WARN", "SMART_ROUTE_STREAM_FALLBACK", {
+            group: model,
+            from: attempt.providerId,
+            model: attempt.model,
+            error: (result && result.error) || "failed",
+          });
+          if (emitted) {
+            // Half a reply is already on the wire; another provider would
+            // splice a second answer into the same SSE stream.
+            resolve(result);
+            return;
+          }
+        }
+        resolve(
+          last || { success: false, error: "Smart Route stream failed", model },
+        );
+      })();
       return;
     }
     // ─── Competition Router ────────────────────────────────
@@ -6425,6 +6951,55 @@ function callModel(
       });
       return;
     }
+    // ─── Smart Route fan-out ───────────────────────────────
+    // "auto" / "auto:<id>" is a virtual model: try each selected model in
+    // click order until one answers. Each attempt is a normal provider call
+    // with an explicit override, so rate limits and cooldowns still apply.
+    if (!providerOverride && smartRoute.isSmartRouteModel(model)) {
+      const group = smartRoute.getGroup(MODELS_DB, model);
+      const attempts = buildSmartRouteAttempts(group);
+      if (!attempts.length) {
+        resolve({
+          success: false,
+          content: "",
+          error:
+            `Smart Route "${model}" has no reachable model. ` +
+            `Select at least one enabled model with a valid provider key in Admin -> Routing.`,
+          errorCode: "smart_route_unavailable",
+          model,
+        });
+        return;
+      }
+      (async () => {
+        let last = null;
+        for (const attempt of attempts) {
+          const result = await callModel(
+            attempt.model,
+            messages,
+            temperature,
+            tools,
+            tool_choice,
+            _retryCount,
+            { providerId: attempt.providerId, config: attempt.candidate.config },
+          );
+          if (result && result.success) {
+            resolve(result);
+            return;
+          }
+          last = result;
+          log("WARN", "SMART_ROUTE_FALLBACK", {
+            group: model,
+            from: attempt.providerId,
+            model: attempt.model,
+            error: (result && result.error) || "failed",
+          });
+        }
+        resolve(
+          last || { success: false, content: "", error: "Smart Route failed", model },
+        );
+      })();
+      return;
+    }
     // ─── Competition Router ────────────────────────────────
     // Use providerOverride if provided, otherwise resolve through competition router
     let providerId, config;
@@ -6436,6 +7011,28 @@ function callModel(
     } else {
       const resolved = resolveProvider(model);
       if (!resolved) {
+        // A configured model whose only providers are in a failure cooldown is
+        // not unknown. Report the real reason so a client retries instead of
+        // rewriting a valid agent mapping.
+        const downProviders = resolveAllProviders(model, {
+          includeUnhealthy: true,
+        });
+        if (downProviders.length) {
+          log("WARN", "CALL_MODEL_ALL_PROVIDERS_DOWN", {
+            model,
+            providers: downProviders.map((p) => p.providerId),
+          });
+          resolve({
+            success: false,
+            content: "",
+            error:
+              `All providers serving "${model}" are temporarily unavailable ` +
+              `(${downProviders.map((p) => p.providerId).join(", ")}). Retry after the cooldown.`,
+            errorCode: "providers_down",
+            model,
+          });
+          return;
+        }
         // No configured provider serves this model. Say so instead of
         // silently answering from an unrelated one.
         log("WARN", "CALL_MODEL_NO_PROVIDER", { model });
@@ -6674,8 +7271,19 @@ function callModel(
             retry: retry + 1,
             hadTools: true,
           });
+          // Stay on the same provider inside a Smart Route attempt: a retry
+          // that drops providerOverride would resolve the bare model again
+          // and could answer from a provider the group never selected.
           resolve(
-            callModel(model, messages, temperature, undefined, undefined, retry + 1),
+            callModel(
+              model,
+              messages,
+              temperature,
+              undefined,
+              undefined,
+              retry + 1,
+              providerOverride,
+            ),
           );
           return;
         }
@@ -6778,10 +7386,9 @@ async function callModelWithTools(
   const MAX_ROUNDS = 5;
   const budget = promptBudgetFor(model);
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    // Don't force tool_choice to "required" — OpenCode free models
-    // (nemotron-3-ultra-free, mimo-v2.5-free, big-pickle) return 400 error
-    // when tool_choice is "required". Let model decide ("auto" behavior).
-    // User can still explicitly pass tool_choice if needed.
+    // Do not synthesize tool_choice="required". Some OpenAI-compatible
+    // backends reject it; leave the choice to the caller and otherwise let the
+    // model decide ("auto"). This is wire behavior, not a provider identity.
     const tc = tool_choice || undefined;
     const fitted = fitPrompt({
       messages,
@@ -7141,7 +7748,13 @@ function finishProxyStream(res, opts) {
   }
   const calls = Array.isArray(o.calls) ? o.calls : [];
   const delta = calls.length && !o.callsStreamed ? { tool_calls: calls } : {};
-  res.write(chunk(delta, calls.length ? "tool_calls" : "stop"));
+  // Most adapters already forwarded the upstream terminal finish_reason
+  // through onChunk. Writing another one produces two terminal chunks; only
+  // synthesize a terminal chunk when the upstream did not provide one (or
+  // when calls arrived only in the final result and were never streamed).
+  if (!o.finished || (calls.length && !o.callsStreamed)) {
+    res.write(chunk(delta, calls.length ? "tool_calls" : "stop"));
+  }
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -8509,6 +9122,75 @@ async function executeMission(
 // agent's persona, short rules, and bounded project excerpts. Tool schemas
 // already travel in the request's `tools` argument, so no tool prose is added.
 // Every build logs its section sizes; hidden context is not allowed.
+// Per-workspace fingerprint of the last prompt context. A change means the
+// SSOT or syllabus was updated (watchdog on read): the next turn sees the new
+// bounded excerpt, never the full file.
+const lastContextFingerprint = new Map();
+
+// Timer-based context invalidation (handover 4.1). One Watchdog per active
+// workspace, capped: a changed SSOT/syllabus clears only that workspace's
+// fingerprint so the next prompt rebuilds its bounded excerpt. The files are
+// the same ones the fingerprint-on-read path hashes, so both paths agree.
+const workspaceWatchdogs = new Map();
+const MAX_WORKSPACE_WATCHDOGS = 200;
+
+function watchWorkspaceForContext(dir) {
+  const key = path.resolve(String(dir || ""));
+  if (!key || key === path.parse(key).root) return null;
+  if (workspaceWatchdogs.has(key)) return workspaceWatchdogs.get(key);
+  const files = [
+    ".zombie/SSOT.md",
+    ".zombie/syllabus.md",
+    ".zombie/project.json",
+    ".zombiecoder/SSOT.md",
+    ".zombiecoder/syllabus.md",
+  ].map((rel) => path.join(key, rel));
+  const intervalMs = Number(process.env.ZC_WATCHDOG_INTERVAL_MS) || 5000;
+  const watcher = new watchdogModule.Watchdog({
+    files,
+    intervalMs,
+    onEvent: (ev) => {
+      if (!ev) return;
+      // modules/watchdog.js emits { kind: "file", change: "changed", ... }.
+      const changeType = ev.change || ev.type;
+      if (
+        changeType !== "changed" &&
+        changeType !== "created" &&
+        changeType !== "deleted"
+      ) {
+        return;
+      }
+      lastContextFingerprint.delete(key);
+      log("INFO", "CONTEXT_CHANGED", {
+        workspace_id: sessionRegistry.workingDirIdFor(key),
+        dir: key,
+        file: path.basename(String(ev.path || "")),
+        type: changeType,
+        hash: ev.hash || "",
+        previous: ev.previous || "",
+        source: "watchdog",
+      });
+    },
+  });
+  watcher.prime();
+  watcher.start();
+  if (workspaceWatchdogs.size >= MAX_WORKSPACE_WATCHDOGS) {
+    const oldest = workspaceWatchdogs.keys().next().value;
+    const old = workspaceWatchdogs.get(oldest);
+    if (old && typeof old.stop === "function") old.stop();
+    workspaceWatchdogs.delete(oldest);
+  }
+  workspaceWatchdogs.set(key, watcher);
+  log("INFO", "WORKSPACE_WATCHDOG", {
+    dir: key,
+    files: files.length,
+    interval_ms: intervalMs,
+    watched: workspaceWatchdogs.size,
+    capped_at: MAX_WORKSPACE_WATCHDOGS,
+  });
+  return watcher;
+}
+
 function buildAgentSystemPrompt(agent, opts) {
   const o = opts || {};
   if (!agent || !agent.id) {
@@ -8545,6 +9227,30 @@ function buildAgentSystemPrompt(agent, opts) {
         sections.syllabus = promptContext.sections.syllabus;
         sections.workspace_id = promptContext.workspaceId;
         sections.fingerprint = promptContext.fingerprint;
+        const previousFp = lastContextFingerprint.get(dir);
+        if (previousFp && previousFp !== promptContext.fingerprint) {
+          log("INFO", "CONTEXT_CHANGED", {
+            dir,
+            previous: previousFp,
+            current: promptContext.fingerprint,
+            ssot_chars: promptContext.sections.ssot,
+            syllabus_chars: promptContext.sections.syllabus,
+          });
+        }
+        lastContextFingerprint.set(dir, promptContext.fingerprint);
+        // The exact bounded bytes that reached the model. The full SSOT and
+        // syllabus stay on disk; this line proves the budget was honoured.
+        log("INFO", "CONTEXT_BUDGET", {
+          agent: agent.id,
+          dir,
+          workspace_id: promptContext.workspaceId,
+          fingerprint: promptContext.fingerprint,
+          ssot_chars: promptContext.sections.ssot,
+          syllabus_chars: promptContext.sections.syllabus,
+          total_chars: promptContext.chars,
+          budget: contextModule.DEFAULT_BUDGET,
+          truncated: promptContext.truncated,
+        });
       }
     }
   }
@@ -9543,6 +10249,8 @@ function loadPersistedRemoteMcpServers() {
         name: String(s.name || "").trim() || deriveRemoteName(s.url),
         url: String(s.url).trim(),
         token: providerSecretStore.decryptSecret(s.token || ""),
+        transport: s.transport === "sse" ? "sse" : "http",
+        enabled: s.enabled !== false,
       }));
   } catch (e) {
     log("WARN", "REMOTE_MCP_CONFIG_LOAD_FAIL", { error: e.message });
@@ -9559,6 +10267,8 @@ function persistRemoteMcpServers() {
         name: s.name,
         url: s.url,
         token: providerSecretStore.encryptSecret(s.token || ""),
+        transport: s.transport === "sse" ? "sse" : "http",
+        enabled: s.enabled !== false,
       }));
     MODELS_DB.prepare(
       "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) " +
@@ -9567,6 +10277,126 @@ function persistRemoteMcpServers() {
   } catch (e) {
     log("WARN", "REMOTE_MCP_CONFIG_SAVE_FAIL", { error: e.message });
   }
+}
+
+// ─── MCP registry bridge (lib/mcp-servers.js) ────
+// Tokens never leave this process: the list reports only that one is stored.
+function listRemoteMcpServers() {
+  return Array.from(mcpRemoteClients.values())
+    .filter((s) => s && s.url)
+    .map((s) => ({
+      name: s.name,
+      url: s.url,
+      transport: s.transport === "sse" ? "sse" : "http",
+      enabled: s.enabled !== false,
+      status: s.status,
+      tools: (s.tools || []).length,
+      lastSeen: s.lastSync || null,
+      error: s.error || null,
+      token: s.token ? "stored" : "",
+      local: false,
+    }));
+}
+
+function removeRemoteMcpTools(name) {
+  const prefix = "remote__" + name + "__";
+  let removed = 0;
+  for (const key of Object.keys(MCP_TOOLS)) {
+    if (key.startsWith(prefix)) {
+      delete MCP_TOOLS[key];
+      removed++;
+    }
+  }
+  return removed;
+}
+
+async function addRemoteMcpServer(def) {
+  const url = String((def && def.url) || "").trim();
+  if (!/^https?:\/\//i.test(url)) {
+    return { ok: false, error: "URL must start with http:// or https://" };
+  }
+  const name =
+    String((def && def.name) || "").trim() || deriveRemoteName(url);
+  const entry = await discoverRemoteMCP({
+    url,
+    name,
+    token: (def && def.token) || "",
+    transport: def && def.transport === "sse" ? "sse" : "http",
+    enabled: true,
+  });
+  persistRemoteMcpServers();
+  mergeRemoteMcpTools();
+  return {
+    ok: entry.status === "connected",
+    name: entry.name,
+    url: entry.url,
+    transport: entry.transport || "http",
+    enabled: true,
+    status: entry.status,
+    tools: (entry.tools || []).length,
+    error: entry.error || null,
+    token: entry.token ? "stored" : "",
+  };
+}
+
+async function setRemoteMcpEnabled(name, enabled) {
+  const key = String(name || "").trim();
+  let entry = mcpRemoteClients.get(key);
+  if (!entry) {
+    const known = parseRemoteMcpServers().find((s) => s.name === key);
+    if (!known) return { ok: false, error: "Unknown remote MCP server: " + key };
+    entry = {
+      name: key,
+      url: known.url,
+      token: known.token || "",
+      transport: known.transport === "sse" ? "sse" : "http",
+      enabled: known.enabled !== false,
+      tools: [],
+      status: "disabled",
+      lastSync: 0,
+      error: "",
+    };
+    mcpRemoteClients.set(key, entry);
+  }
+  if (!enabled) {
+    entry.enabled = false;
+    entry.status = "disabled";
+    entry.error = "";
+    const removedTools = removeRemoteMcpTools(key);
+    persistRemoteMcpServers();
+    log("INFO", "ADMIN_MCP_DISABLE", { name: key, removedTools });
+    return { ok: true, name: key, enabled: false, removedTools };
+  }
+  entry.enabled = true;
+  const connected = await discoverRemoteMCP(entry);
+  persistRemoteMcpServers();
+  const merged = mergeRemoteMcpTools();
+  log("INFO", "ADMIN_MCP_ENABLE", {
+    name: key,
+    status: connected.status,
+    tools: (connected.tools || []).length,
+  });
+  return {
+    ok: connected.status === "connected",
+    name: key,
+    enabled: true,
+    status: connected.status,
+    tools: (connected.tools || []).length,
+    error: connected.error || null,
+    merged,
+  };
+}
+
+function removeRemoteMcpServer(name) {
+  const key = String(name || "").trim();
+  if (!mcpRemoteClients.has(key)) {
+    return { ok: false, error: "Unknown remote MCP server: " + key };
+  }
+  mcpRemoteClients.delete(key);
+  const removedTools = removeRemoteMcpTools(key);
+  persistRemoteMcpServers();
+  log("INFO", "ADMIN_MCP_REMOVE", { name: key, removedTools });
+  return { ok: true, name: key, removedTools };
 }
 
 function parseRemoteMcpServers() {
@@ -9669,6 +10499,8 @@ async function discoverRemoteMCP(server) {
     url,
     name: name || host,
     token: token || "",
+    transport: server.transport === "sse" ? "sse" : "http",
+    enabled: server.enabled !== false,
     tools: [],
     status: "connecting",
     lastSync: 0,
@@ -9676,6 +10508,14 @@ async function discoverRemoteMCP(server) {
     addedAt: Date.now(),
   };
   mcpRemoteClients.set(entry.name, entry);
+  // An admin-disabled server is registered but never dialled, and it must not
+  // look connected after a restart. Re-enabling calls this again with
+  // enabled:true.
+  if (entry.enabled === false) {
+    entry.status = "disabled";
+    entry.error = "";
+    return entry;
+  }
   try {
     const init = await mcpRemoteRequest(
       url,
@@ -10250,8 +11090,41 @@ async function executeMcpTool(tool, args, ctx) {
           ],
         };
       }
-      mcpWorkingDir = newDir;
-      // Only update mcpWorkingDir — ALLOWED_DIRS remains static.
+      // Handover 4.5: a working-directory switch is session-bound. The global
+      // fallback is read-only after boot; only an explicit opt-in keeps the
+      // legacy process-wide switch (multi-workspace servers must not do this).
+      const requestedSessionId = String(
+        args.session_id || args.sessionId || (ctx && ctx.sessionId) || "",
+      ).trim();
+      const allowGlobalSwitch = process.env.ZC_ALLOW_GLOBAL_WORKDIR === "true";
+      if (!requestedSessionId && !allowGlobalSwitch) {
+        log("WARN", "SET_WORKING_DIR_UNBOUND", {
+          dir: newDir,
+          reason: "session_id required; global fallback is read-only",
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "Working directory not changed: pass session_id (or X-MCP-Client-Dir / X-Project-Id) " +
+                "so the switch stays inside one session. The process-global workspace is read-only by design.",
+            },
+          ],
+          isError: true,
+        };
+      }
+      if (!requestedSessionId && allowGlobalSwitch) {
+        mcpWorkingDir = newDir;
+        log("WARN", "SET_WORKING_DIR_GLOBAL_LEGACY", {
+          dir: newDir,
+          reason: "ZC_ALLOW_GLOBAL_WORKDIR=true",
+        });
+      } else {
+        sessionDirs.set(requestedSessionId, newDir);
+        watchWorkspaceForContext(newDir);
+      }
+      // ALLOWED_DIRS remains static regardless of the switch.
       const dirStr = path.resolve(newDir);
       if (
         !ALLOWED_DIRS.some(
@@ -10272,20 +11145,21 @@ async function executeMcpTool(tool, args, ctx) {
       // real session so /api/sessions, the agent tool loop and a restart all
       // agree on which workspace this task owns.
       const session = ensureSessionForDir({
-        sessionId: args.session_id || args.sessionId || "",
+        sessionId: requestedSessionId,
         workingDir: newDir,
         clientId: args.client_id || "mcp",
         editor: args.editor || "mcp",
         source: "mcp",
       });
-      const reloaded = readSSOT(newDir);
+      const effectiveDir = getEffectiveDir(session.id) || newDir;
+      const reloaded = readSSOT(effectiveDir);
       return {
         content: [
           {
             type: "text",
             text:
               "Working directory set to: " +
-              mcpWorkingDir +
+              effectiveDir +
               "\nSession: " +
               session.id +
               "\n" +
@@ -10294,13 +11168,13 @@ async function executeMcpTool(tool, args, ctx) {
                 : "SSOT auto-generated at: " + ssotPath) +
               "\n" +
               "Project: " +
-              path.basename(newDir) +
+              path.basename(effectiveDir) +
               " | " +
               (reloaded ? reloaded.length + " bytes" : "unknown"),
           },
         ],
         session_id: session.id,
-        working_dir: mcpWorkingDir,
+        working_dir: effectiveDir,
       };
     }
     case "get_working_dir": {
@@ -11113,18 +11987,34 @@ function handleMCP(req, res) {
     if (forwardNotice) log("INFO", "MCP_PROTOCOL_FORWARD", forwardNotice);
 
     if (method === "initialize") {
-      const clientName =
-        params?.clientInfo?.name || clientNameFromHeader || "unknown";
+      const identity = mcpIdentity.resolveIdentity({
+        clientInfo: params?.clientInfo,
+        headers: req.headers,
+        cached: mcpSocketIdentity(req),
+        workspaces: [CHECKOUT_ROOT, mcpWorkingDir],
+      });
+      // The client is an editor, never a project. A path-like clientInfo.name
+      // is rejected by resolveIdentity; the resolved label (JetBrains,
+      // OpenCode, ...) is what logs and the MCP page must show.
+      const clientName = identity.name;
       const clientVersion = params?.clientInfo?.version || "unknown";
       const negotiated = mcpProtocol.negotiateProtocolVersion(params?.protocolVersion);
       const editor = mcpProtocol.detectEditor(params?.clientInfo, req.headers);
-      mcpActiveConnections++;
+      const initActor = mcpIdentity.actorFields(req, {
+        clientInfo: params?.clientInfo,
+        cached: mcpSocketIdentity(req),
+        workspaces: [CHECKOUT_ROOT, mcpWorkingDir],
+      });
       rememberMcpIdentity(req, {
-        client: clientName !== "unknown" ? clientName : clientNameFromHeader,
-        agent: params?.agent_id || params?.clientInfo?.agent,
+        client: identity.id !== "unknown" ? identity.label : "",
+        client_id: identity.id,
+        agent: initActor.agent,
+        user_agent: initActor.user_agent,
       });
       log("INFO", "MCP_INIT", {
         client: clientName,
+        client_id: identity.id,
+        client_source: identity.source,
         version: clientVersion,
         protocol: negotiated.requested || "unknown",
         negotiated: negotiated.version,
@@ -11176,7 +12066,9 @@ function handleMCP(req, res) {
       });
       if (boot.source !== "cwd") {
         detectedDir = boot.dir;
-        mcpWorkingDir = detectedDir;
+        // No process-global mutation here: client A's initialize must never
+        // repoint client B's fallback workspace. The dir is bound to this
+        // transport's session further below.
         log("INFO", "MCP_WORKSPACE_DETECTED", {
           client: clientName,
           dir: detectedDir,
@@ -11184,9 +12076,17 @@ function handleMCP(req, res) {
           created: boot.created.length,
         });
       } else {
-        log("INFO", "MCP_WORKSPACE_FALLBACK", {
+        // A bare cwd is the stable checkout root (cwd: CHECKOUT_ROOT), not the
+        // mutable mcpWorkingDir a previous request selected. Register it as the
+        // workspace so a roots-less client still gets a real working directory
+        // and a workspace id instead of the old "no workspace" dead end.
+        detectedDir = boot.dir;
+        // Do not mutate the process-wide mcpWorkingDir here: client A's
+        // initialize would then change client B's fallback workspace. The
+        // session dir is bound below, after the session id exists.
+        log("INFO", "MCP_WORKSPACE_CWD", {
           client: clientName,
-          dir: boot.dir,
+          dir: detectedDir,
           source: boot.source,
         });
       }
@@ -11221,9 +12121,28 @@ function handleMCP(req, res) {
       const sessionId = mcpProtocol.sessionIdFor({
         editor,
         workspaceDir: boot.dir,
+        // Unique per initialize. A reconnect is a new transport; sharing the
+        // previous id let a stale DELETE remove the live client ~50ms later.
+        nonce: crypto.randomUUID(),
       });
+      // Bind the workspace to this transport's session, not to the global
+      // fallback. Tool calls and the prompt builder resolve the dir through
+      // getEffectiveDir(sessionId), so two projects never share context.
+      if (detectedDir) {
+        sessionDirs.set(sessionId, detectedDir);
+        watchWorkspaceForContext(detectedDir);
+        log("INFO", "SESSION_DIR_BOUND", {
+          session: sessionId.slice(0, 24),
+          dir: detectedDir,
+        });
+      }
+      const actor = requestActor(req);
       const clientData = {
         name: effectiveName,
+        client_id: identity.id,
+        client_source: identity.source,
+        agent: actor.agent,
+        user_agent: actor.user_agent,
         version: clientVersion,
         protocolVersion: negotiated.version,
         requestedProtocolVersion: negotiated.requested,
@@ -11232,18 +12151,69 @@ function handleMCP(req, res) {
         connected_at: now,
         last_seen: now,
         status: "active",
-        working_dir: mcpWorkingDir || "",
+        working_dir: detectedDir || mcpWorkingDir || "",
         detected_dir: detectedDir || "",
         session_id: sessionId,
         request_id: id?.toString().slice(0, 8) || "",
         tools_used: 0,
         anonymous: clientName === "unknown",
       };
+      // A reconnect reuses the client name. Replacing the dead entry is still
+      // one live connection, not a second one; only a genuinely new client
+      // increments the counter (this is what kept active_connections stuck).
+      const previousClient = mcpClients.get(effectiveName);
+      if (!previousClient) {
+        mcpActiveConnections++;
+      } else {
+        // Keep the old session id as a link and carry the counters forward.
+        // The transport gets a new id (a stale DELETE must not kill it), but
+        // the replace is no longer a blind overwrite.
+        clientData.replaces = previousClient.session_id || "";
+        clientData.tools_used = Number(previousClient.tools_used) || 0;
+        if (previousClient.session_id !== sessionId) {
+          log("INFO", "MCP_CLIENT_REPLACED", {
+            name: effectiveName,
+            previous: String(previousClient.session_id || "").slice(0, 24),
+            current: sessionId.slice(0, 24),
+            preserved: {
+              tools_used: clientData.tools_used,
+              working_dir: previousClient.working_dir || "",
+            },
+          });
+        }
+      }
       mcpClients.set(effectiveName, clientData);
       saveClient(clientData);
 
+      // session_log: durable per-user mapping. This is the row the admin
+      // Sessions page reads; the live transport stays in sessions.json.
+      const mcpAuth = authFromRequest(req);
+      const mcpAgentId =
+        params?.agent_id ||
+        params?.clientInfo?.agent ||
+        (editor ? editor.id : "") ||
+        "";
+      const sessionWorkingDir = detectedDir || boot.dir || mcpWorkingDir || "";
+      recordSessionTouch(sessionId, {
+        editor: editor ? editor.id : "mcp",
+        agent: mcpAgentId,
+        status: "active",
+        user_agent: req.headers["user-agent"] || null,
+        client_id: effectiveName,
+        conversation_id: sessionId,
+        working_dir: sessionWorkingDir,
+        working_dir_id: sessionRegistry.workingDirIdFor(sessionWorkingDir),
+        workspace_id: sessionRegistry.workingDirIdFor(sessionWorkingDir),
+        replaces: previousClient && previousClient.session_id
+          ? previousClient.session_id
+          : "",
+        transport: "mcp",
+        user_id: mcpAuth.ok === true && mcpAuth.user ? mcpAuth.user.id : 0,
+        agent_id: mcpAgentId,
+      });
+
       const hasRoots = boot.source === "mcp-roots" || boot.source === "header";
-      const hasWorkspace = boot.source !== "cwd";
+      const hasWorkspace = !!detectedDir;
       log("INFO", "MCP_CLIENT_CONNECTED", {
         name: effectiveName,
         anonymous: clientName === "unknown",
@@ -11342,11 +12312,19 @@ function handleMCP(req, res) {
         }
       }
       if (newRootDir && newRootDir !== mcpWorkingDir) {
-        mcpWorkingDir = newRootDir;
+        // Bind the caller's session; never repoint the process-global
+        // workspace from one client's roots notification.
+        const rootsSession = String(req.headers["mcp-session-id"] || "").trim();
+        if (rootsSession) {
+          sessionDirs.set(rootsSession, newRootDir);
+          watchWorkspaceForContext(newRootDir);
+        }
         refreshSSOT(newRootDir);
         log("INFO", "MCP_WORKSPACE_CHANGED", {
           dir: newRootDir,
+          session: rootsSession ? rootsSession.slice(0, 24) : "",
           ssot: "auto-regenerated",
+          global: false,
         });
       }
       res.writeHead(202);
@@ -11420,7 +12398,13 @@ function handleMCP(req, res) {
       }
       log("INFO", "MCP_TOOLS_CALL", { tool: name, ...requestActor(req) });
       trackToolUsage(name);
-      executeMcpTool(name, args || {})
+      // Carry the transport session into the tool context so file/shell tools
+      // resolve this client's workspace instead of the process-wide fallback.
+      const callSessionId = String(req.headers["mcp-session-id"] || "").trim();
+      const callCtx = callSessionId
+        ? { sessionId: callSessionId, source: "mcp-http" }
+        : undefined;
+      executeMcpTool(name, args || {}, callCtx)
         .then((result) => {
           jsonResponse(res, 200, { jsonrpc: "2.0", id, result });
           log("INFO", "REQUEST", {
@@ -11500,7 +12484,15 @@ function handleUdsMcpMessage(socket, message) {
         }
       },
     });
-    if (boot.source !== "cwd") mcpWorkingDir = boot.dir;
+    if (boot.source !== "cwd") {
+      // UDS transport: keep the detected dir on this socket's bootstrap
+      // result only. A global write here leaked one editor's workspace into
+      // every later HTTP client.
+      log("INFO", "MCP_UDS_WORKSPACE", {
+        dir: boot.dir,
+        source: boot.source,
+      });
+    }
     if (boot.created.includes(boot.paths.ssot)) refreshSSOT(boot.dir);
     const udsDir = ensureZombiecoderDir(boot.dir);
     const editor = mcpProtocol.detectEditor(params?.clientInfo);
@@ -11898,64 +12890,137 @@ function getRateLimitState(domain) {
       cooldownMs: parseInt(process.env.RATE_LIMIT_COOLDOWN || "120000", 10),
       originalMessage: null,
       domain: domain,
+      // One account can have several models with independent limits. A
+      // single {provider, model} slot let a later 429 overwrite an earlier
+      // one, so the next request retried models already known to be limited.
+      entries: new Map(),
     };
+  }
+  if (!(RATE_LIMIT_STATES[domain].entries instanceof Map)) {
+    RATE_LIMIT_STATES[domain].entries = new Map();
   }
   return RATE_LIMIT_STATES[domain];
 }
 
+function rateLimitKey(providerId, model) {
+  return String(providerId || "") + "\u0000" + String(model || "");
+}
+
+function pruneRateLimitState(state) {
+  const now = Date.now();
+  for (const [key, entry] of state.entries) {
+    if (now - entry.detectedAt > state.cooldownMs) state.entries.delete(key);
+  }
+  // Keep the legacy summary fields pointing at the newest live entry so
+  // /health and older callers keep a truthful single-line answer.
+  let latest = null;
+  for (const entry of state.entries.values()) {
+    if (!latest || entry.detectedAt >= latest.detectedAt) latest = entry;
+  }
+  state.limited = !!latest;
+  state.provider = latest ? latest.provider : null;
+  state.model = latest ? latest.model : null;
+  state.detectedAt = latest ? latest.detectedAt : null;
+  state.originalMessage = latest ? latest.message : null;
+}
+
 function isRateLimited(providerId, model, domain) {
   const state = getRateLimitState(domain || DETECTED_DOMAIN);
-  if (!state.limited) return false;
-  if (Date.now() - state.detectedAt > state.cooldownMs) {
-    state.limited = false;
-    state.provider = null;
-    state.model = null;
-    return false;
+  pruneRateLimitState(state);
+  if (!state.entries.size) return false;
+  if (!providerId) return true;
+  const provider = String(providerId);
+  // A 429 without a model name applies to the whole provider.
+  if (state.entries.has(rateLimitKey(provider, ""))) return true;
+  if (model) return state.entries.has(rateLimitKey(provider, model));
+  for (const entry of state.entries.values()) {
+    if (String(entry.provider) === provider) return true;
   }
-  if (providerId && state.provider !== providerId) return false;
-  if (model && state.model && state.model !== model) return false;
-  return true;
+  return false;
 }
 
 function setRateLimited(providerId, model, errorMessage, domain) {
-  const state = getRateLimitState(domain || DETECTED_DOMAIN);
-  state.limited = true;
-  state.provider = providerId;
-  state.model = model;
-  state.detectedAt = Date.now();
-  state.originalMessage = errorMessage;
+  const domainKey = domain || DETECTED_DOMAIN;
+  const state = getRateLimitState(domainKey);
+  pruneRateLimitState(state);
+  const entry = {
+    provider: providerId || "",
+    model: model || "",
+    detectedAt: Date.now(),
+    message: errorMessage || "",
+  };
+  state.entries.set(rateLimitKey(entry.provider, entry.model), entry);
+  pruneRateLimitState(state);
   log("WARN", "RATE_LIMIT_DETECTED", {
-    domain: domain || DETECTED_DOMAIN,
-    provider: providerId,
-    model: model,
+    domain: domainKey,
+    provider: entry.provider,
+    model: entry.model,
     cooldown: state.cooldownMs + "ms",
+    limitedModels: state.entries.size,
     error: errorMessage,
   });
 }
 
-function getRateLimitStatus(domain) {
+function getRateLimitStatus(domain, providerId, model) {
   const domainKey = domain || DETECTED_DOMAIN;
   const state = getRateLimitState(domainKey);
-  if (!state.limited) {
-    return { limited: false, domain: domainKey };
+  pruneRateLimitState(state);
+  let entry = null;
+  if (providerId) {
+    entry =
+      state.entries.get(rateLimitKey(providerId, model)) ||
+      state.entries.get(rateLimitKey(providerId, "")) ||
+      null;
+    if (!entry && !model) {
+      for (const item of state.entries.values()) {
+        if (String(item.provider) === String(providerId)) {
+          entry = item;
+          break;
+        }
+      }
+    }
   }
-  const elapsed = Date.now() - state.detectedAt;
+  if (!entry) {
+    for (const item of state.entries.values()) {
+      if (!entry || item.detectedAt >= entry.detectedAt) entry = item;
+    }
+  }
+  if (!entry) {
+    return {
+      limited: false,
+      domain: domainKey,
+      limitedModels: 0,
+      models: [],
+    };
+  }
+  const elapsed = Date.now() - entry.detectedAt;
   const remaining = Math.max(0, state.cooldownMs - elapsed);
+  const models = Array.from(state.entries.values())
+    .sort((a, b) => b.detectedAt - a.detectedAt)
+    .map((item) => ({
+      provider: item.provider,
+      model: item.model,
+      detectedAt: new Date(item.detectedAt).toISOString(),
+      remainingMs: Math.max(0, state.cooldownMs - (Date.now() - item.detectedAt)),
+      message: item.message,
+    }));
   return {
     limited: true,
     domain: domainKey,
     serverType: DOMAIN_CFG.type,
-    provider: state.provider,
-    model: state.model,
+    provider: entry.provider,
+    model: entry.model,
     remainingMs: remaining,
     remainingSec: Math.ceil(remaining / 1000),
-    detectedAt: new Date(state.detectedAt).toISOString(),
+    detectedAt: new Date(entry.detectedAt).toISOString(),
     maxRateLimit: DOMAIN_CFG.maxRateLimitPerServer,
+    limitedModels: models.length,
+    models,
     message:
       "[RateLimited] " +
       domainKey +
       " " +
-      (state.provider === "providerId" ? "providerId" : state.provider) +
+      (entry.provider || "provider") +
       " rate limit (HTTP 429). Retry in " +
       Math.ceil(remaining / 1000) +
       "s.",
@@ -12213,6 +13278,81 @@ function jsonResponse(res, status, data) {
   res.end(body);
 }
 
+function jsonResponseCookie(res, status, data, setCookie) {
+  const body = JSON.stringify(data);
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+  };
+  if (setCookie) headers["Set-Cookie"] = setCookie;
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+/**
+ * Standalone external form served at /register and /login. The same POST
+ * endpoints accept JSON, so an operator can mount this form at any individual
+ * URL or call the API directly from curl.
+ */
+function renderUserAuthPage(mode) {
+  const isRegister = mode === "register";
+  const title = isRegister ? "Create account" : "Sign in";
+  const action = isRegister ? "/api/auth/register" : "/api/auth/login";
+  const fields = isRegister
+    ? [
+        '<label>Name<input name="name" required autocomplete="name"></label>',
+        '<label>Email<input name="email" type="email" required autocomplete="email"></label>',
+        '<label>Phone<input name="phone" autocomplete="tel"></label>',
+        '<label>Password<input name="password" type="password" minlength="8" required autocomplete="new-password"></label>',
+      ].join("")
+    : [
+        '<label>Email<input name="email" type="email" required autocomplete="username"></label>',
+        '<label>Password<input name="password" type="password" required autocomplete="current-password"></label>',
+      ].join("");
+  const footer = isRegister
+    ? 'Already have an account? <a href="/login">Sign in</a>. New accounts stay inactive until an admin approves them.'
+    : 'Need an account? <a href="/register">Register</a>.';
+  return [
+    "<!doctype html>",
+    '<html lang="en"><head><meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    "<title>" + title + " · Mission Barisal</title>",
+    "<style>",
+    "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f14;color:#e6edf3;font:14px/1.5 system-ui,sans-serif}",
+    "form{width:min(360px,92vw);background:#121820;border:1px solid #263241;border-radius:12px;padding:22px}",
+    "h1{font-size:18px;margin:0 0 14px}",
+    "label{display:block;margin:10px 0;color:#8b9bb0;font-size:12px}",
+    "input{display:block;width:100%;box-sizing:border-box;margin-top:5px;padding:9px 10px;border-radius:7px;border:1px solid #263241;background:#18212b;color:#e6edf3}",
+    "button{width:100%;margin-top:12px;padding:10px;border:0;border-radius:7px;background:#4ea1ff;color:#03111f;font-weight:700;cursor:pointer}",
+    "p{color:#8b9bb0;font-size:12px}",
+    "a{color:#4ea1ff}",
+    "#msg{min-height:18px;margin-top:10px;font-size:12px}",
+    "</style></head><body>",
+    '<form id="authForm">',
+    "<h1>" + title + "</h1>",
+    fields,
+    '<button type="submit">' + title + "</button>",
+    '<div id="msg" role="status" aria-live="polite"></div>',
+    "<p>" + footer + "</p>",
+    "</form>",
+    "<script>",
+    "var form=document.getElementById('authForm');",
+    "form.addEventListener('submit',async function(event){",
+    "  event.preventDefault();",
+    "  var msg=document.getElementById('msg');",
+    "  msg.textContent='Working...';",
+    "  var payload={};",
+    "  new FormData(form).forEach(function(value,key){payload[key]=value;});",
+    "  try{",
+    "    var res=await fetch('" + action + "',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});",
+    "    var data=await res.json().catch(function(){return {};});",
+    "    msg.textContent=data.message||data.error||(res.ok?'Done':'HTTP '+res.status);",
+    "  }catch(error){msg.textContent='Network error: '+error.message;}",
+    "});",
+    "</script></body></html>",
+  ].join("\n");
+}
+
 /**
  * One SSE event for the web UI, bounded by WEB_UI_MAX_BYTES. An oversized
  * event is never written silently: the client gets an explicit error frame
@@ -12462,33 +13602,43 @@ function recordAgentStat(agent, ok, model, provider) {
 }
 
 function recordSessionTouch(sessionId, info) {
-  if (!sessionId) return;
-  const now = Date.now();
-  const i = info || {};
-  dbRun(
-    `INSERT INTO session_log (id, editor, agent, model, provider, status, requests, created_at, last_seen, user_agent)
-     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       requests = requests + 1,
-       last_seen = excluded.last_seen,
-       editor = COALESCE(excluded.editor, editor),
-       agent = COALESCE(excluded.agent, agent),
-       model = COALESCE(excluded.model, model),
-       provider = COALESCE(excluded.provider, provider),
-       status = COALESCE(excluded.status, status),
-       user_agent = COALESCE(excluded.user_agent, user_agent)`,
-    [
-      sessionId,
-      i.editor || null,
-      i.agent || null,
-      i.model || null,
-      i.provider || null,
-      i.status || "active",
-      i.created_at || now,
-      now,
-      i.user_agent || null,
-    ],
-  );
+  if (!sessionId || !MODELS_DB) return;
+  try {
+    sessionLogStore.upsert(
+      MODELS_DB,
+      Object.assign({ id: sessionId }, info || {}),
+    );
+  } catch (e) {
+    log("DEBUG", "SESSION_LOG_FAIL", { error: e.message });
+  }
+}
+
+/**
+ * Handover 4.4: name the three ledgers explicitly instead of making callers
+ * guess what `sessions_rows` means. The old fields stay as aliases so existing
+ * dashboards keep working while they migrate to `ledger.durable_sessions`.
+ */
+function healthLedger() {
+  let durable = 0;
+  try {
+    if (MODELS_DB) {
+      const row = MODELS_DB.prepare(
+        "SELECT COUNT(*) AS c FROM session_log",
+      ).get();
+      durable = row ? row.c : 0;
+    }
+  } catch (_) {
+    /* a broken ledger must not make /health fail */
+  }
+  return {
+    durable_sessions: durable,
+    durable_source: "sqlite:session_log",
+    live_transports: mcpActiveConnections,
+    sessions_json_rows: readSessions().length,
+    clients_json_rows: readClients().length,
+    alias_note:
+      "sessions_rows/clients_rows are JSON registries; durable_sessions is the per-user history",
+  };
 }
 
 function recordRequestLog(row) {
@@ -12496,10 +13646,11 @@ function recordRequestLog(row) {
   try {
     const now = Date.now();
     MODELS_DB.prepare(
-      `INSERT INTO request_log (ts, path, session_id, editor, agent, model, provider, upstream_provider, status, ok, elapsed_ms, swap_count, domain, prompt_tokens, completion_tokens, total_tokens)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO request_log (ts, req_id, path, session_id, editor, agent, model, provider, upstream_provider, status, ok, elapsed_ms, swap_count, domain, prompt_tokens, completion_tokens, total_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       now,
+      row.req_id || requestContext.currentId() || null,
       row.path || null,
       row.session_id || null,
       row.editor || null,
@@ -12633,20 +13784,36 @@ function handleWorkspace(req, res) {
         generated = true;
         // Also auto-generate syllabus.md for this workspace
         autoSyllabus(wsPath);
-        // Update global working directory (fallback)
-        mcpWorkingDir = wsPath;
-        // Also store per-session dir if x-session-id is provided
-        if (data.xSessionId) {
-          sessionDirs.set(data.xSessionId, wsPath);
+        // Handover 4.5: never repoint the process-global workspace from an
+        // unauthenticated HTTP body. Bind the caller's session instead.
+        const wsSession = String(
+          data.xSessionId || req.headers["x-session-id"] || "",
+        ).trim();
+        if (wsSession) {
+          sessionDirs.set(wsSession, wsPath);
+          watchWorkspaceForContext(wsPath);
           log("INFO", "SESSION_DIR_SET", {
-            session: data.xSessionId.slice(0, 8),
+            session: wsSession.slice(0, 8),
             dir: wsPath,
+          });
+        } else if (process.env.ZC_ALLOW_GLOBAL_WORKDIR === "true") {
+          mcpWorkingDir = wsPath;
+          log("WARN", "WORKSPACE_GLOBAL_LEGACY", {
+            path: wsPath,
+            source: data.source || "unknown",
+            reason: "ZC_ALLOW_GLOBAL_WORKDIR=true",
+          });
+        } else {
+          log("WARN", "WORKSPACE_GLOBAL_BLOCKED", {
+            path: wsPath,
+            source: data.source || "unknown",
+            reason: "no session id; global fallback is read-only",
           });
         }
         log("INFO", "WORKSPACE_SSOT", {
           path: wsPath,
           source: data.source || "unknown",
-          workingDir: mcpWorkingDir,
+          workingDir: wsSession ? sessionDirs.get(wsSession) : getEffectiveDir(""),
         });
       } catch (e) {
         log("WARN", "WORKSPACE_SSOT_FAILED", {
@@ -12893,9 +14060,23 @@ const handleHttpRequest = async (req, res) => {
     // the existing model-list route serves it instead of 404.
     url = url.slice(4);
   }
-  const reqId = crypto.randomUUID
+  // Honor a caller-supplied correlation id (safe charset only) so a client or
+  // reverse proxy can link its own trace to this server. Otherwise mint one.
+  const incomingReqId = String(req.headers["x-request-id"] || "")
+    .trim()
+    .slice(0, 64)
+    .replace(/[^A-Za-z0-9._-]/g, "");
+  const reqId = incomingReqId || (crypto.randomUUID
     ? crypto.randomUUID().slice(0, 8)
-    : String(Date.now()).slice(-8);
+    : String(Date.now()).slice(-8));
+  // Publish the id to every async hop of this request: log() and zc-log attach
+  // it to each line, and recordRequestLog stores it on the request_log row.
+  requestContext.enter({ reqId, method, url });
+  try {
+    res.setHeader("X-Request-Id", reqId);
+  } catch (_) {
+    /* headers already sent by an early route */
+  }
 
   // VISUAL EVENT FLOW: Show every request in terminal with the real caller.
   // Model discovery has no agent identity by design; report the count and an
@@ -12923,7 +14104,23 @@ const handleHttpRequest = async (req, res) => {
   // Store reqId on response for downstream use
   res._reqId = reqId;
   const _origEnd = res.end.bind(res);
+  let responseLogged = false;
   res.end = function (chunk, encoding, cb) {
+    if (!responseLogged) {
+      responseLogged = true;
+      // One summary line per HTTP request, success or failure, tagged with the
+      // same req_id as every other line of this request. The admin Runtime
+      // Logs rack reads these to answer "what happened to this request?".
+      const status = res.statusCode || 200;
+      const done = {
+        method,
+        url,
+        status,
+        ok: status < 400,
+        elapsed: Date.now() - startTime,
+      };
+      zclog.raw(status >= 500 ? "ERROR" : status >= 400 ? "WARN" : "INFO", "api", "REQUEST_DONE", done);
+    }
     visualEventFlow("response", `[${reqId}] ${res.statusCode || 200}`, {
       elapsed: Date.now() - startTime + "ms",
       bytes: chunk ? chunk.length || 0 : 0,
@@ -12973,7 +14170,7 @@ const handleHttpRequest = async (req, res) => {
   );
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, X-Verify-Token, X-Working-Dir, X-File-Name, X-Admin-Token, X-Api-Key",
+    "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, X-Verify-Token, X-Working-Dir, X-File-Name, X-Admin-Token, X-Api-Key, X-Request-Id",
   );
   res.setHeader("Access-Control-Allow-Credentials", "true");
   res.setHeader("Access-Control-Max-Age", "86400");
@@ -13055,6 +14252,13 @@ const handleHttpRequest = async (req, res) => {
         elapsed: Date.now() - startTime,
       });
       const rateLimit = getRateLimitStatus();
+      // A live MCP transport is an active session even when sessions.json is
+      // empty. The dashboard reads this number; reporting 0 while two
+      // transports are open made it claim there were no sessions at all.
+      const activeSessionCount = Math.max(
+        cleanExpired().length,
+        mcpActiveConnections,
+      );
       jsonResponse(res, 200, {
         healthy: true,
         instance_id: INSTANCE_ID,
@@ -13067,7 +14271,16 @@ const handleHttpRequest = async (req, res) => {
         hasFrontend: DOMAIN_CFG.hasFrontend,
         maxRateLimit: DOMAIN_CFG.maxRateLimitPerServer,
         uptime: Math.floor((Date.now() - STATS.startTime) / 1000),
-        session_count: cleanExpired().length,
+        // Thin-session split: rows is the ledger size, live is open MCP
+        // transports. session_count stays as a backward-compatible alias for
+        // the admin dashboard and /status consumers.
+        session_count: activeSessionCount,
+        sessions_active: activeSessionCount,
+        sessions_live: mcpActiveConnections,
+        sessions_rows: readSessions().length,
+        clients_rows: readClients().length,
+        // Named ledger split (handover 4.4). Additive: the fields above stay.
+        ledger: healthLedger(),
         // Additive provider block: the process can be healthy while a specific
         // provider is unknown/down/stale. Each entry is the exact snapshot the
         // admin provider list reads, so the two surfaces always agree.
@@ -13136,9 +14349,12 @@ const handleHttpRequest = async (req, res) => {
         return;
       }
       const state = getRateLimitState(requestDomain);
+      state.entries.clear();
       state.limited = false;
       state.provider = null;
       state.model = null;
+      state.detectedAt = null;
+      state.originalMessage = null;
       log("INFO", "RATE_LIMIT_RESET", { domain: requestDomain });
       jsonResponse(res, 200, {
         success: true,
@@ -13261,9 +14477,24 @@ const handleHttpRequest = async (req, res) => {
         status: 200,
         elapsed: Date.now() - startTime,
       });
+      // identity.json is the SSOT for who this deployment is. The domain
+      // config only contributes deployment facts (project/runtime/server);
+      // it must not silently replace the owner with its Development User
+      // fallback. systemIdentityCore() is the same frozen object every other
+      // identity surface (headers, prompts, session metadata) already uses.
+      const core = systemIdentityCore();
       jsonResponse(res, 200, {
         system_identity: {
           ...requestConfig.identity,
+          name: core.name,
+          product: core.product,
+          version: core.version,
+          tagline: core.tagline,
+          branding: core.branding,
+          contact: core.contact,
+          license: core.license,
+          identity_anchor: core.identity_anchor,
+          source: "identity.json",
           server: {
             domain: requestDomain,
             type: requestConfig.type,
@@ -13295,6 +14526,34 @@ const handleHttpRequest = async (req, res) => {
         owned_by: "mission-barisal",
         ...udsModelFields(),
       });
+
+      // Smart Route virtual models. Every group owns the canonical id
+      // "auto:<id>"; the default group also answers on the stable "auto"
+      // alias. Both ids are advertised so clients and agent mapping can use
+      // the authentic group id instead of guessing the default.
+      try {
+        const virtualModels = [];
+        for (const entry of smartRoute.modelEntries(MODELS_DB)) {
+          const ids = entry.alias
+            ? [entry.alias, entry.canonical]
+            : [entry.canonical];
+          for (const id of ids) {
+            virtualModels.push({
+              id,
+              object: "model",
+              created: Math.floor((entry.group.updatedAt || Date.now()) / 1000),
+              owned_by: "smart-route",
+              ...udsModelFields(),
+            });
+          }
+        }
+        const known = new Set(agentModels.map((m) => m.id));
+        agentModels.unshift(
+          ...virtualModels.filter((m) => !known.has(m.id)),
+        );
+      } catch (_) {
+        /* no group table yet */
+      }
 
       log("INFO", "REQUEST", {
         method,
@@ -13389,7 +14648,7 @@ const handleHttpRequest = async (req, res) => {
             providerName: p.name,
             type: p.type,
             apiModel: "*",
-            free: true,
+            free: false,
             object: "model",
             created: Math.floor(Date.now() / 1000),
             owned_by: p.name,
@@ -13403,7 +14662,7 @@ const handleHttpRequest = async (req, res) => {
               providerName: p.name,
               type: p.type,
               apiModel: getApiModelName(m),
-              free: true,
+              free: isFreeCatalogEntry(getModelName(m), getApiModelName(m), p.name),
               object: "model",
               created: Math.floor(Date.now() / 1000),
               owned_by: p.name,
@@ -13566,6 +14825,29 @@ const handleHttpRequest = async (req, res) => {
     // admin credential and the panel-session cookie. lib/admin-routes.js
     // receives the same guard via ctx. No UI file is required to boot.
     if (await adminApi.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── Projects API (per-user workspace rows + browser execution) ───
+    // Same admin guard as the other admin modules; a user API key is accepted
+    // for the caller's own rows. Mounted next to the other DB mutation routes.
+    if (await adminProjects.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── Smart Route groups (auto model) ──────────────────────
+    // Routing policy, not panel UI: lib/smart-route.js owns the group table.
+    if (await smartRoute.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── MCP server registry (list / test / save / toggle) ────
+    // The protocol lives in lib/mcp-servers.js (MCP subsystem). This is only
+    // the route mount: same credential + panel-session guard, and it never
+    // touches the provider routing path.
+    if (await mcpServers.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── Admin database tools (view / export / import / backup) ──
+    if (await adminDbTools.handle(adminApiContext(), req, res, url, method)) return;
+
+    // ─── Runtime log rack + per-request trace ─────────────────
+    // Reads the bounded tail of logs/zc.jsonl and request_log rows; admin
+    // credential + panel session required like every other admin module.
+    if (await adminLogs.handle(adminApiContext(), req, res, url, method)) return;
 
     // ─── GET /admin/zombie — optional admin page ──────────────
     // Served directly by this process: no Nginx hop, no upstream fetch. The
@@ -13880,18 +15162,30 @@ const handleHttpRequest = async (req, res) => {
           const envResult = syncEnvModelsToDb();
           const syncResult = await runNormalizerSync();
           normalizeProviderPriorities("adminFullSync");
-          const db = syncModelsToDb();
           refreshFreeModels();
+          const entries = Object.entries(syncResult.results || {});
+          const failed = entries
+            .filter(([, r]) => !r.ok && !r.skipped)
+            .map(([id]) => id);
+          const fetchedOk = entries.filter(([, r]) => r.ok).length;
+          // A sync where every reachable provider failed, or one of them did,
+          // is not a success. Skipped providers (disabled/no key) are not
+          // failures. The UI shows a red toast for this, never "Sync done".
+          const success = failed.length === 0 && fetchedOk > 0;
           log("INFO", "NORMALIZE_FULL_SYNC", {
-            providers: Object.keys(syncResult.results).length,
+            providers: entries.length,
+            fetched: fetchedOk,
+            failed,
+            success,
           });
           jsonResponse(res, 200, {
-            success: true,
+            success,
             mode: "full",
             normalizer: "Haq Mawla Universal Response Normalizer",
+            failed,
             env: envResult.db,
             results: syncResult.results,
-            db,
+            db: syncResult.db,
             providers: Object.entries(PROVIDER_CONFIG)
               .sort(
                 ([, a], [, b]) =>
@@ -14529,17 +15823,112 @@ const handleHttpRequest = async (req, res) => {
         return;
       }
 
+      // Project-bound execution: the browser picks a project row and sends
+      // X-Project-Id. The workspace is bound to THIS request's session, never
+      // to the process-global fallback (handover 4.5).
+      const projectHeader = String(req.headers["x-project-id"] || "").trim();
+      if (projectHeader) {
+        const projectRow = projectsStore.get(MODELS_DB, projectHeader);
+        if (!projectRow) {
+          jsonResponse(res, 404, {
+            error: {
+              message: "Unknown project id: " + projectHeader,
+              type: "invalid_request_error",
+              code: "project_not_found",
+            },
+          });
+          return;
+        }
+        if (!adminAuthorized(req) && Number(projectRow.user_id) > 0) {
+          const caller = authFromRequest(req);
+          const callerId =
+            caller && caller.ok === true && caller.user
+              ? Number(caller.user.id) || 0
+              : 0;
+          if (callerId !== Number(projectRow.user_id)) {
+            log("WARN", "PROJECT_ACCESS_DENIED", {
+              project: projectRow.id,
+              owner: projectRow.user_id,
+              caller: callerId,
+              path: url,
+            });
+            jsonResponse(res, 403, {
+              error: {
+                message: "Project belongs to another user",
+                type: "invalid_request_error",
+                code: "project_forbidden",
+              },
+            });
+            return;
+          }
+        }
+        const boundSessionId = String(
+          req.headers["x-session-id"] || parsed.session_id || "",
+        ).trim();
+        if (!boundSessionId) {
+          jsonResponse(res, 400, {
+            error: {
+              message:
+                "X-Session-Id is required for a project-bound execution; refusing to switch the global workspace",
+              type: "invalid_request_error",
+              code: "session_id_required",
+            },
+          });
+          return;
+        }
+        sessionDirs.set(boundSessionId, projectRow.path);
+        recordSessionTouch(boundSessionId, {
+          editor: "browser",
+          agent: parsed.model || "mission",
+          conversation_id: boundSessionId,
+          working_dir: projectRow.path,
+          working_dir_id: sessionRegistry.workingDirIdFor(projectRow.path),
+          workspace_id: sessionRegistry.workingDirIdFor(projectRow.path),
+          transport: "http",
+          user_id: Number(projectRow.user_id) || 0,
+          agent_id: parsed.model || "mission",
+        });
+        watchWorkspaceForContext(projectRow.path);
+        log("INFO", "PROJECT_BOUND", {
+          project: projectRow.id,
+          name: projectRow.name,
+          dir: projectRow.path,
+          session: boundSessionId.slice(0, 24),
+          source: "x-project-id",
+        });
+      }
+
       // A native client may attach its current directory to the request.
-      // Origin-bearing browsers stay behind the normal CORS gate.
+      // Origin-bearing browsers stay behind the normal CORS gate. A switch is
+      // session-bound; the global fallback needs an explicit opt-in.
       const requestedDir = req.headers["x-working-dir"];
       if (requestedDir && (!req.headers.origin || isOriginAllowed(req.headers.origin))) {
-        const resolved = path.resolve(String(requestedDir));
+        const resolved = path.resolve(expandHome(String(requestedDir)));
         try {
           if (fs.statSync(resolved).isDirectory()) {
-            mcpWorkingDir = resolved;
-            const sid = req.headers["x-session-id"];
-            if (sid) sessionDirs.set(String(sid), resolved);
-            log("INFO", "CHAT_WORKDIR", { dir: resolved, via: "x-working-dir" });
+            const sid = String(req.headers["x-session-id"] || "").trim();
+            if (sid) {
+              sessionDirs.set(sid, resolved);
+              watchWorkspaceForContext(resolved);
+              log("INFO", "CHAT_WORKDIR", {
+                dir: resolved,
+                session: sid.slice(0, 24),
+                via: "x-working-dir",
+                scope: "session",
+              });
+            } else if (process.env.ZC_ALLOW_GLOBAL_WORKDIR === "true") {
+              mcpWorkingDir = resolved;
+              log("WARN", "CHAT_WORKDIR", {
+                dir: resolved,
+                via: "x-working-dir",
+                scope: "global-legacy",
+              });
+            } else {
+              log("WARN", "CHAT_WORKDIR_UNBOUND", {
+                dir: resolved,
+                reason: "X-Session-Id required; global switch disabled",
+              });
+            }
           }
         } catch (_) {
           log("WARN", "CHAT_WORKDIR_INVALID", { dir: resolved });
@@ -14779,6 +16168,7 @@ const handleHttpRequest = async (req, res) => {
       }
       if (auth.ok === true) {
         sessionMeta.auth_user = auth.user;
+        touchUserAccess(auth.user, req);
         // UI-1: enforce per-user limits (token quota / expiry)
         const lim = checkUserLimits(auth.user);
         if (!lim.ok) {
@@ -14821,6 +16211,18 @@ const handleHttpRequest = async (req, res) => {
           editor: parsed.editor || "hermes",
           status: "active",
           user_agent: req.headers["user-agent"] || null,
+          client_id: session.client_id,
+          conversation_id: session.conversation_id,
+          working_dir: session.working_dir,
+          working_dir_id: session.working_dir_id,
+          transport: "http",
+          user_id: auth.ok === true && auth.user ? auth.user.id : 0,
+          agent_id:
+            sessionMeta.agent_id ||
+            parsed.agent_id ||
+            parsed.agent ||
+            parsed.editor ||
+            "",
         });
       } else {
         // Update existing session metadata
@@ -15148,13 +16550,31 @@ const handleHttpRequest = async (req, res) => {
       const isAgent =
         hasAgentPrefix || AGENTS.some((a) => a.id === requestedAgentId);
       if (!isAgent) {
+        // Smart Route: "auto" / "auto:<id>" is a virtual model served by the
+        // admin's ordered group. An empty group is a configuration error, not
+        // an unknown model.
+        const smartGroup = smartRoute.isSmartRouteModel(model)
+          ? smartRoute.getGroup(MODELS_DB, model)
+          : null;
+        if (smartRoute.isSmartRouteModel(model) && (!smartGroup || !smartGroup.models.length)) {
+          jsonResponse(res, 404, {
+            error: {
+              message:
+                `Smart Route "${model}" has no models selected. ` +
+                `Open Admin -> Routing and add at least one model to the group.`,
+              type: "invalid_request_error",
+              code: "smart_route_empty",
+            },
+          });
+          return;
+        }
         // Only providers that actually advertise THIS model may serve it.
         // A different model from the same provider is never a fallback.
-        let orderedProviders = resolveAllProviders(model);
+        let orderedProviders = smartGroup ? [] : resolveAllProviders(model);
         // Optional pin: honor exactly one provider, with no fallback. A pin is
         // an explicit operator/debug choice, so a failure must surface as that
         // provider's error instead of another provider's answer.
-        if (pinnedProvider) {
+        if (pinnedProvider && !smartGroup) {
           const pinnedConfig = PROVIDER_CONFIG[pinnedProvider];
           if (!pinnedConfig) {
             jsonResponse(res, 400, {
@@ -15200,7 +16620,7 @@ const handleHttpRequest = async (req, res) => {
           (candidate) =>
             providerKeyState(candidate.providerId, candidate.config).ok,
         );
-        if (orderedProviders.length && !keyedProviders.length) {
+        if (!smartGroup && orderedProviders.length && !keyedProviders.length) {
           const blocked = orderedProviders[0];
           log("WARN", "PROXY_PROVIDER_KEY_MISSING", {
             model,
@@ -15217,7 +16637,7 @@ const handleHttpRequest = async (req, res) => {
           });
           return;
         }
-        if (!orderedProviders.length) {
+        if (!smartGroup && !orderedProviders.length) {
           // A model that exists but whose only providers are inside a failure
           // cooldown is NOT an unknown model. Say "temporarily unavailable"
           // so a client retries later instead of rewriting its config.
@@ -15259,10 +16679,16 @@ const handleHttpRequest = async (req, res) => {
           return;
         }
 
+        // One ordered attempt list: the group selections for a Smart Route
+        // model, otherwise every provider that advertises the requested model.
+        const smartAttempts = smartGroup ? buildSmartRouteAttempts(smartGroup) : [];
         log("INFO", "PROXY_ROUTE", {
           model,
-          primaryProvider: orderedProviders[0]?.providerId,
-          fallbackCount: orderedProviders.length - 1,
+          primaryProvider: smartGroup
+            ? (smartAttempts[0] || {}).providerId
+            : orderedProviders[0]?.providerId,
+          fallbackCount: (smartGroup ? smartAttempts.length : orderedProviders.length) - 1,
+          smartRoute: smartGroup ? smartGroup.id : null,
           pinnedProvider: pinnedProvider || null,
           stream,
           messages: messages.length,
@@ -15280,6 +16706,7 @@ const handleHttpRequest = async (req, res) => {
         let sseId = null;
         let sseCreated = null;
         let sseToolCalls = false;
+        let sseFinished = false;
         let activeProviderId = null;
         const onProxyChunk = stream
           ? (delta, chunk) => {
@@ -15315,6 +16742,7 @@ const handleHttpRequest = async (req, res) => {
             }
             const upstream = chunk && chunk.choices && chunk.choices[0];
             const finish = upstream ? upstream.finish_reason : null;
+            if (finish) sseFinished = true;
             res.write(
               "data: " +
               JSON.stringify({
@@ -15329,14 +16757,59 @@ const handleHttpRequest = async (req, res) => {
           }
           : null;
 
-        // Provider fallback keeps the requested model. Trying another model
-        // from the same provider used to answer a request with a completely
-        // different model and provider; that path is removed.
-        for (const candidate of keyedProviders) {
-          log("INFO", "PROXY_TRY", { model, provider: candidate.providerId });
+        // Provider fallback keeps the requested model. A Smart Route attempt
+        // list carries a different model per entry, so one group can switch
+        // both model and provider on a rate limit or upstream failure.
+        const attempts = smartGroup
+          ? smartAttempts
+          : keyedProviders.map((candidate) => ({
+              model,
+              candidate,
+              providerId: candidate.providerId,
+            }));
+        if (!attempts.length) {
+          const allLimited =
+            smartGroup &&
+            smartGroup.models.length > 0 &&
+            smartGroup.models.every((entry) =>
+              isRateLimited(entry.provider, entry.model),
+            );
+          if (allLimited) {
+            // A known 429 is an honest upstream rate limit, not an unknown
+            // model or a broken configuration. Keep the OpenAI error shape
+            // and refuse to hammer the same limited models again.
+            jsonResponse(res, 502, {
+              error: {
+                message: getRateLimitStatus(DETECTED_DOMAIN).message,
+                model,
+                tried_providers: [],
+                code: "rate_limited",
+              },
+            });
+            return;
+          }
+          jsonResponse(res, 503, {
+            error: {
+              message:
+                `Smart Route "${model}" has no reachable model right now. ` +
+                `Every selected provider is disabled, keyless or cooling down.`,
+              type: "server_error",
+              code: "smart_route_unavailable",
+            },
+          });
+          return;
+        }
+        for (const attempt of attempts) {
+          const candidate = attempt.candidate;
+          const attemptModel = attempt.model;
+          log("INFO", "PROXY_TRY", {
+            model: attemptModel,
+            provider: candidate.providerId,
+            via: smartGroup ? model : undefined,
+          });
           activeProviderId = candidate.providerId;
           proxyResult = await proxyChatCompletion(
-            model,
+            attemptModel,
             messages,
             stream,
             temperature,
@@ -15347,22 +16820,42 @@ const handleHttpRequest = async (req, res) => {
           );
           if (proxyResult.success) {
             usedProvider = candidate.providerId;
-            usedModel = model;
+            usedModel = attemptModel;
             break;
           }
           lastError = proxyResult.error;
           log("WARN", "PROXY_FAIL", {
-            model,
+            model: attemptModel,
             provider: candidate.providerId,
+            via: smartGroup ? model : undefined,
             error: lastError,
           });
-          if (stream) break;
+          if (stream && (sseStarted || !smartGroup)) break;
         }
 
         if (!proxyResult || !proxyResult.success) {
           const failure = lastError || "No provider that serves this model succeeded";
           if (stream && sseStarted) {
-            res.write("data: " + JSON.stringify({ error: { message: failure } }) + "\n\n");
+            // A bare {error} frame is not a chat.completion.chunk, and strict
+            // OpenAI-compatible clients (opencode) reject it with
+            // "Invalid opencode/chat-completions stream event". Close with a
+            // schema-valid terminal chunk that still carries the failure text.
+            if (!sseFinished) {
+              res.write(
+                "data: " +
+                JSON.stringify({
+                  id:
+                    sseId ||
+                    "chatcmpl-" + crypto.randomUUID().replace(/-/g, ""),
+                  object: "chat.completion.chunk",
+                  created: sseCreated || Math.floor(Date.now() / 1000),
+                  model,
+                  choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                  error: { message: failure },
+                }) +
+                "\n\n",
+              );
+            }
             res.write("data: [DONE]\n\n");
             res.end();
             return;
@@ -15371,7 +16864,7 @@ const handleHttpRequest = async (req, res) => {
             error: {
               message: failure,
               model,
-              tried_providers: orderedProviders.map((p) => p.providerId),
+              tried_providers: attempts.map((a) => a.providerId),
             },
           });
           // telemetry: proxy total failure (which provider died trying)
@@ -15432,6 +16925,7 @@ const handleHttpRequest = async (req, res) => {
             origin: req.headers.origin,
             calls: proxyResult && proxyResult.tool_calls,
             callsStreamed: sseToolCalls,
+            finished: sseFinished,
           });
           return;
         }
@@ -16034,28 +17528,137 @@ const handleHttpRequest = async (req, res) => {
       return;
     }
 
-    // ─── POST /api/auth/verify (Phase B + UI-1) — api_key → session token ──
-    if (url === "/api/auth/verify" && method === "POST") {
+    // ─── External auth pages: /register and /login ────────────
+    // A form at an individual URL that posts to the same JSON endpoints.
+    if ((url === "/register" || url === "/register/") && method === "GET") {
+      const html = renderUserAuthPage("register");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+      return;
+    }
+    if ((url === "/login" || url === "/login/") && method === "GET") {
+      const html = renderUserAuthPage("login");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+      return;
+    }
+
+    // ─── POST /api/auth/register — public signup stays inactive ──
+    if (url === "/api/auth/register" && method === "POST") {
+      if (!MODELS_DB) {
+        jsonResponse(res, 503, { error: "sqlite unavailable" });
+        return;
+      }
       const body = await readBody(req);
       let p;
-      try { p = JSON.parse(body); } catch (e) {
+      try { p = body ? JSON.parse(body) : {}; } catch (e) {
         jsonResponse(res, 400, { error: "Invalid JSON" });
         return;
       }
-      const key = p.api_key || "";
-      if (!key || !MODELS_DB) {
-        jsonResponse(res, 401, { error: "api_key required (and sqlite must be available)" });
+      const name = String(p.name || "").trim();
+      const email = usersAuth.normalizeEmail(p.email || p.gmail || "");
+      const phone = String(p.phone || "").trim();
+      const password = String(p.password || "");
+      if (!name) { jsonResponse(res, 400, { error: "name is required" }); return; }
+      if (!usersAuth.isValidEmail(email)) {
+        jsonResponse(res, 400, { error: "valid email is required" });
         return;
       }
-      const hash = sha256Hex(key);
-      const user = MODELS_DB.prepare(
-        "SELECT id, name, enabled, token_limit, valid_days, token_used, expires_at, created_at FROM users WHERE api_key = ?",
-      ).get(hash);
-      if (!user || user.enabled !== 1) {
-        jsonResponse(res, 401, { error: "invalid api_key" });
+      if (password.length < 8) {
+        jsonResponse(res, 400, { error: "password must be at least 8 characters" });
         return;
       }
-      // UI-1: enforce token limit + valid_days expiry BEFORE issuing session.
+      const duplicate = MODELS_DB.prepare(
+        "SELECT id FROM users WHERE email = ? AND email <> ''",
+      ).get(email);
+      if (duplicate) {
+        jsonResponse(res, 409, { error: "email already registered" });
+        return;
+      }
+      const now = Date.now();
+      const uuid = usersAuth.generateUuid();
+      // A registration has no usable API key yet: the stored hash is a random
+      // placeholder and token_prefix stays empty until an admin approves it.
+      const placeholderKey = usersAuth.hashApiKey("pending:" + uuid);
+      const device = usersAuth.deviceInfo(req, p.device_info);
+      try {
+        MODELS_DB.prepare(
+          `INSERT INTO users
+             (name, email, phone, password_hash, role, is_admin, status, source,
+              uuid, session_cookie, last_ip, device_info, api_key, api_limit,
+              api_used, api_expires_at, token_prefix, verified_at, last_seen,
+              enabled, token_limit, valid_days, token_used, expires_at,
+              created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'user', 0, 'inactive', 'register', ?, '', ?, ?, ?,
+                   0, 0, 0, '', 0, ?, 0, 0, 0, 0, 0, ?, ?)`,
+        ).run(
+          name, email, phone, usersAuth.hashPassword(password), uuid,
+          usersAuth.clientIp(req), device, placeholderKey, now, now, now,
+        );
+        log("INFO", "USER_REGISTERED", { name, email, status: "inactive" });
+        jsonResponse(res, 201, {
+          ok: true,
+          status: "inactive",
+          source: "register",
+          message: "Registration received. An admin must approve this account before login.",
+        });
+      } catch (e) {
+        jsonResponse(res, 500, { error: "register failed: " + e.message });
+      }
+      return;
+    }
+
+    // ─── POST /api/auth/login — external login + persistent session ──
+    if (url === "/api/auth/login" && method === "POST") {
+      if (!MODELS_DB) {
+        jsonResponse(res, 503, { error: "sqlite unavailable" });
+        return;
+      }
+      const body = await readBody(req);
+      let p;
+      try { p = body ? JSON.parse(body) : {}; } catch (e) {
+        jsonResponse(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      const identifier = String(p.email || p.name || "").trim();
+      const password = String(p.password || "");
+      const apiKey = String(p.api_key || "").trim();
+      let user = null;
+      if (apiKey) {
+        user = userRowByApiKey(apiKey);
+      } else if (identifier) {
+        const email = usersAuth.normalizeEmail(identifier);
+        user = MODELS_DB.prepare(
+          "SELECT * FROM users WHERE email <> '' AND lower(email) = lower(?)",
+        ).get(email);
+        if (!user) {
+          user = MODELS_DB.prepare("SELECT * FROM users WHERE name = ?").get(identifier);
+        }
+      }
+      if (!user) {
+        jsonResponse(res, 401, { error: "invalid credentials" });
+        return;
+      }
+      if (!apiKey) {
+        if (!user.password_hash || !usersAuth.verifyPassword(password, user.password_hash)) {
+          jsonResponse(res, 401, { error: "invalid credentials" });
+          return;
+        }
+      }
+      if (!usersAuth.isActive(user)) {
+        jsonResponse(res, 403, {
+          error: "account inactive",
+          status: String(user.status || "inactive"),
+          message: "An admin must approve this account before login.",
+        });
+        return;
+      }
       const limitCheck = checkUserLimits(user);
       if (!limitCheck.ok) {
         jsonResponse(res, limitCheck.code || 403, {
@@ -16066,28 +17669,108 @@ const handleHttpRequest = async (req, res) => {
         });
         return;
       }
-      const token = crypto.randomBytes(24).toString("hex");
-      const sid = "s_" + crypto.randomBytes(8).toString("hex");
-      const now = Date.now();
-      const expires = now + SESSION_TTL_MS;
-      MODELS_DB.prepare(
-        "INSERT INTO sessions (id, user_id, token, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-      ).run(sid, user.id, token, now, expires);
-      log("INFO", "AUTH_VERIFY_OK", { user: user.name });
+      const session = issueUserSession(user, req);
+      log("INFO", "AUTH_LOGIN_OK", { user: user.name, admin: !!limitCheck.admin });
+      jsonResponseCookie(res, 200, {
+        ok: true,
+        valid: true,
+        session_verified: true,
+        user: usersAuth.publicUser(user),
+        usage: {
+          used: limitCheck.used || 0,
+          limit: limitCheck.limit || 0,
+          unlimited: !!limitCheck.unlimited,
+          expires_at: limitCheck.expires_at || 0,
+        },
+        session_id: session.sid,
+        session_token: session.token,
+        expires_at: session.expires,
+        ttl_ms: SESSION_TTL_MS,
+      }, usersAuth.sessionCookie(session.token, {
+        maxAgeMs: SESSION_TTL_MS,
+        secure: adminAuth.requestIsSecure(req),
+      }));
+      return;
+    }
+
+    // ─── GET /api/auth/me — reuse a verified session, no re-auth ──
+    if (url === "/api/auth/me" && method === "GET") {
+      const auth = authFromRequest(req);
+      if (!auth || auth.ok !== true) {
+        jsonResponse(res, 401, {
+          ok: false,
+          valid: false,
+          error: (auth && auth.reason) || "not authenticated",
+        });
+        return;
+      }
       jsonResponse(res, 200, {
         ok: true,
-        user: { id: user.id, name: user.name },
+        valid: true,
+        session_verified: true,
+        user: usersAuth.publicUser(auth.user),
+      });
+      return;
+    }
+
+    // ─── POST /api/auth/verify (Phase B + UI-1) — api_key → session token ──
+    if (url === "/api/auth/verify" && method === "POST") {
+      const body = await readBody(req);
+      let p;
+      try { p = body ? JSON.parse(body) : {}; } catch (e) {
+        jsonResponse(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      const bearer = String(req.headers.authorization || "");
+      const key = String(p.api_key || "").trim() ||
+        (bearer.startsWith("Bearer ") ? bearer.slice(7).trim() : "");
+      if (!key || !MODELS_DB) {
+        jsonResponse(res, 401, { error: "api_key required (and sqlite must be available)" });
+        return;
+      }
+      const user = userRowByApiKey(key);
+      if (!user) {
+        jsonResponse(res, 401, { error: "invalid api_key" });
+        return;
+      }
+      // UI-1: enforce api limit + expiry BEFORE issuing a session.
+      const limitCheck = checkUserLimits(user);
+      if (!limitCheck.ok) {
+        jsonResponse(res, limitCheck.code || 403, {
+          error: limitCheck.reason,
+          used: limitCheck.used,
+          limit: limitCheck.limit,
+          expires_at: limitCheck.expires_at,
+        });
+        return;
+      }
+      const session = issueUserSession(user, req);
+      log("INFO", "AUTH_VERIFY_OK", { user: user.name, admin: !!limitCheck.admin });
+      jsonResponseCookie(res, 200, {
+        ok: true,
+        valid: true,
+        session_verified: true,
+        user: usersAuth.publicUser(user),
         usage: {
-          used: user.token_used || 0,
-          limit: user.token_limit || 0,
+          used: limitCheck.used || 0,
+          limit: limitCheck.limit || 0,
+          unlimited: !!limitCheck.unlimited,
           valid_days: user.valid_days || 0,
           expires_at: limitCheck.expires_at || 0,
         },
-        session_id: sid,
-        session_token: token,
-        expires_at: expires,
+        session_id: session.sid,
+        session_token: session.token,
+        expires_at: session.expires,
         ttl_ms: SESSION_TTL_MS,
-      });
+        curl: usersAuth.buildCurl({
+          baseUrl: publicBaseUrl(),
+          apiKey: key,
+          model: usersAuth.resolveCurlModel({ preferred: String(p.model || ""), db: MODELS_DB, smartRoute }),
+        }),
+      }, usersAuth.sessionCookie(session.token, {
+        maxAgeMs: SESSION_TTL_MS,
+        secure: adminAuth.requestIsSecure(req),
+      }));
       return;
     }
 
@@ -16095,48 +17778,61 @@ const handleHttpRequest = async (req, res) => {
     if (url === "/api/auth/session" && method === "POST") {
       const body = await readBody(req);
       let p;
-      try { p = JSON.parse(body); } catch (e) {
+      try { p = body ? JSON.parse(body) : {}; } catch (e) {
         jsonResponse(res, 400, { error: "Invalid JSON" });
         return;
       }
-      const token = p.session_token || p.token || "";
+      const token = p.session_token || p.token || usersAuth.sessionTokenFromRequest(req);
       if (!token || !MODELS_DB) {
         jsonResponse(res, 401, { error: "session_token required (and sqlite must be available)" });
         return;
       }
       const sess = MODELS_DB.prepare(
-        `SELECT s.id, s.user_id, s.expires_at, u.name, u.enabled
-         FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
+        "SELECT id, user_id, expires_at FROM sessions WHERE token = ?",
       ).get(token);
       if (!sess) { jsonResponse(res, 401, { error: "invalid session" }); return; }
-      if (sess.enabled !== 1) { jsonResponse(res, 403, { error: "user disabled" }); return; }
+      const user = userRowById(sess.user_id);
+      if (!user) { jsonResponse(res, 401, { error: "invalid session" }); return; }
+      if (!usersAuth.isActive(user)) {
+        jsonResponse(res, 403, { error: "user inactive" });
+        return;
+      }
       if (sess.expires_at < Date.now()) {
         MODELS_DB.prepare("DELETE FROM sessions WHERE id = ?").run(sess.id);
         jsonResponse(res, 401, { error: "session expired" });
         return;
       }
+      const now = Date.now();
+      MODELS_DB.prepare(
+        "UPDATE sessions SET verified = 1, verified_at = COALESCE(NULLIF(verified_at, 0), ?), last_seen = ? WHERE id = ?",
+      ).run(now, now, sess.id);
       jsonResponse(res, 200, {
         ok: true,
         valid: true,
-        user: { id: sess.user_id, name: sess.name },
+        session_verified: true,
+        user: usersAuth.publicUser(user),
         expires_at: sess.expires_at,
       });
       return;
     }
 
-    // ─── POST /api/auth/logout (Phase B) — revoke token ────────
+    // ─── POST /api/auth/logout (Phase B) — revoke token + cookie ──
     if (url === "/api/auth/logout" && method === "POST") {
       const body = await readBody(req);
       let p;
-      try { p = JSON.parse(body); } catch (e) {
+      try { p = body ? JSON.parse(body) : {}; } catch (e) {
         jsonResponse(res, 400, { error: "Invalid JSON" });
         return;
       }
-      const token = p.session_token || p.token || "";
+      const token = p.session_token || p.token || usersAuth.sessionTokenFromRequest(req);
       if (MODELS_DB && token) {
+        const row = MODELS_DB.prepare("SELECT user_id FROM sessions WHERE token = ?").get(token);
         MODELS_DB.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+        if (row) {
+          MODELS_DB.prepare("UPDATE users SET session_cookie = '' WHERE id = ?").run(row.user_id);
+        }
       }
-      jsonResponse(res, 200, { ok: true });
+      jsonResponseCookie(res, 200, { ok: true }, usersAuth.clearSessionCookie());
       return;
     }
 
@@ -16151,10 +17847,26 @@ const handleHttpRequest = async (req, res) => {
         return;
       }
       const rows = MODELS_DB.prepare(
-        `SELECT id, name, enabled, token_limit, valid_days, token_used, expires_at, created_at
+        `SELECT id, name, email, phone, role, is_admin, status, source, uuid,
+                api_limit, api_used, api_expires_at, token_prefix, verified_at,
+                last_seen, last_ip, device_info, password_reset_at, enabled,
+                token_limit, valid_days, token_used, expires_at, created_at, updated_at,
+                (SELECT COUNT(*) FROM sessions s WHERE s.user_id = users.id) AS session_count,
+                (SELECT COUNT(*) FROM sessions s WHERE s.user_id = users.id AND s.expires_at > ?) AS active_session_count,
+                (CASE WHEN api_key_enc IS NOT NULL AND api_key_enc <> '' THEN 1 ELSE 0 END) AS key_copyable
          FROM users ORDER BY id ASC`,
-      ).all();
-      jsonResponse(res, 200, { count: rows.length, users: rows });
+      ).all(Date.now());
+      const users = rows.map((row) => {
+        const admin = usersAuth.isAdminUser(row);
+        return Object.assign({}, row, {
+          is_admin: admin ? 1 : 0,
+          role: admin ? "admin" : (row.role || "user"),
+          unlimited: admin,
+          has_api_key: !!row.token_prefix,
+          key_copyable: Number(row.key_copyable) === 1,
+        });
+      });
+      jsonResponse(res, 200, { count: users.length, users });
       return;
     }
 
@@ -16170,31 +17882,88 @@ const handleHttpRequest = async (req, res) => {
       }
       const body = await readBody(req);
       let a;
-      try { a = JSON.parse(body); } catch (e) {
+      try { a = body ? JSON.parse(body) : {}; } catch (e) {
         jsonResponse(res, 400, { error: "Invalid JSON" });
         return;
       }
-      const name = (a.name || "user").toString().trim();
+      const name = String(a.name || "").trim();
       if (!name) {
         jsonResponse(res, 400, { error: "name is required" });
         return;
       }
-      const tokenLimit = Math.max(0, parseInt(a.token_limit, 10) || 0);
-      const validDays = Math.max(0, parseInt(a.valid_days, 10) || 0);
-      const apiKey = "mb_" + crypto.randomBytes(16).toString("hex");
-      const hash = sha256Hex(apiKey);
+      const email = usersAuth.normalizeEmail(a.email || a.gmail || "");
+      if (email && !usersAuth.isValidEmail(email)) {
+        jsonResponse(res, 400, { error: "valid email is required" });
+        return;
+      }
+      if (email) {
+        const duplicate = MODELS_DB.prepare(
+          "SELECT id FROM users WHERE email = ? AND email <> ''",
+        ).get(email);
+        if (duplicate) {
+          jsonResponse(res, 409, { error: "email already registered" });
+          return;
+        }
+      }
+      const role = String(a.role || "user").trim().toLowerCase() === "admin" ? "admin" : "user";
+      const isAdmin = role === "admin";
+      const phone = String(a.phone || "").trim();
+      const apiKey = usersAuth.generateApiKey();
+      const hash = usersAuth.hashApiKey(apiKey);
+      const prefix = apiKey.slice(0, 12) + "…";
+      const daysText = a.days !== undefined
+        ? a.days
+        : a.duration !== undefined
+          ? a.duration
+          : a.valid_days;
+      let validDays = usersAuth.parseDurationDays(daysText);
+      const startDate = a.start_date || a.date || "";
+      let expiresAt = Math.max(0, parseInt(a.expires_at || a.api_expires_at, 10) || 0) ||
+        usersAuth.computeExpiry(startDate, daysText);
+      let apiLimit = Math.max(0, parseInt(a.api_limit !== undefined ? a.api_limit : a.token_limit, 10) || 0);
+      // Admins are unlimited: no API cap, no expiry, no day window.
+      if (isAdmin) {
+        apiLimit = 0;
+        expiresAt = 0;
+        validDays = 0;
+      }
+      const status = String(a.status || "active").toLowerCase() === "inactive" ? "inactive" : "active";
+      const enabled = status === "active" ? 1 : 0;
+      const passwordHash = a.password ? usersAuth.hashPassword(String(a.password)) : "";
       const now = Date.now();
+      const uuid = usersAuth.generateUuid();
       try {
-        MODELS_DB.prepare(
-          `INSERT INTO users (name, api_key, enabled, token_limit, valid_days, token_used, expires_at, created_at)
-           VALUES (?, ?, ?, ?, ?, 0, 0, ?)`,
-        ).run(name, hash, a.enabled === undefined ? 1 : a.enabled ? 1 : 0, tokenLimit, validDays, now);
-        log("INFO", "USER_CREATED", { name, token_limit: tokenLimit, valid_days: validDays });
+        const result = MODELS_DB.prepare(
+          `INSERT INTO users
+             (name, email, phone, password_hash, role, is_admin, status, source,
+              uuid, session_cookie, last_ip, device_info, api_key, api_key_enc, api_limit,
+              api_used, api_expires_at, token_prefix, verified_at, last_seen,
+              enabled, token_limit, valid_days, token_used, expires_at,
+              created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'admin', ?, '', '', '', ?, ?, ?, 0, ?,
+                   ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)`,
+        ).run(
+          name, email, phone, passwordHash, role, isAdmin ? 1 : 0, status,
+          uuid, hash, usersAuth.encryptSecret(apiKey), apiLimit, expiresAt, prefix, now, enabled,
+          apiLimit, validDays, expiresAt, now, now,
+        );
+        const id = Number(result.lastInsertRowid);
+        const row = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+        log("INFO", "USER_CREATED", {
+          name, role, status, api_limit: apiLimit, expires_at: expiresAt,
+        });
         jsonResponse(res, 200, {
           ok: true,
-          user: { name, token_limit: tokenLimit, valid_days: validDays, enabled: 1 },
+          status,
+          source: "admin",
+          user: usersAuth.publicUser(row),
           api_key: apiKey,
-          note: "api_key shown once — store it safely (stored as sha256 hash on server)",
+          curl: usersAuth.buildCurl({
+            baseUrl: publicBaseUrl(),
+            apiKey,
+            model: usersAuth.resolveCurlModel({ preferred: String(a.model || ""), db: MODELS_DB, smartRoute }),
+          }),
+          note: "api_key shown once; the admin panel can copy it again from the encrypted copy.",
         });
       } catch (e) {
         jsonResponse(res, 500, { error: "create failed: " + e.message });
@@ -16202,7 +17971,359 @@ const handleHttpRequest = async (req, res) => {
       return;
     }
 
-    // ─── UI-1: /api/admin/users/:id — update limits / enabled ──
+    // ─── POST /api/admin/users/:id/approve — activate a signup ──
+    if (url.startsWith("/api/admin/users/") && url.endsWith("/approve") && method === "POST") {
+      if (!adminRouteAuthorized(req)) {
+        jsonResponse(res, 401, { error: "Unauthorized: ADMIN_TOKEN and panel session required" });
+        return;
+      }
+      if (!MODELS_DB) {
+        jsonResponse(res, 503, { error: "sqlite unavailable" });
+        return;
+      }
+      const id = parseInt(
+        decodeURIComponent(url.slice("/api/admin/users/".length, -"/approve".length)),
+        10,
+      );
+      if (!id) { jsonResponse(res, 400, { error: "invalid user id" }); return; }
+      const existing = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      if (!existing) { jsonResponse(res, 404, { error: "user not found" }); return; }
+      const apiKey = usersAuth.generateApiKey();
+      const now = Date.now();
+      MODELS_DB.prepare(
+        `UPDATE users SET status = 'active', enabled = 1, api_key = ?,
+           api_key_enc = ?, token_prefix = ?,
+           verified_at = COALESCE(NULLIF(verified_at, 0), ?),
+           updated_at = ? WHERE id = ?`,
+      ).run(
+        usersAuth.hashApiKey(apiKey),
+        usersAuth.encryptSecret(apiKey),
+        apiKey.slice(0, 12) + "…",
+        now,
+        now,
+        id,
+      );
+      const row = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      log("INFO", "USER_APPROVED", { id, name: row.name });
+      jsonResponse(res, 200, {
+        ok: true,
+        status: "active",
+        source: row.source,
+        user: usersAuth.publicUser(row),
+        api_key: apiKey,
+        curl: usersAuth.buildCurl({
+          baseUrl: publicBaseUrl(),
+          apiKey,
+          model: usersAuth.resolveCurlModel({ db: MODELS_DB, smartRoute }),
+        }),
+      });
+      return;
+    }
+
+    // ─── GET /api/admin/metrics/accounts — users/sessions/device aggregate ──
+    if (url === "/api/admin/metrics/accounts" && method === "GET") {
+      if (!adminRouteAuthorized(req)) {
+        jsonResponse(res, 401, { error: "Unauthorized: ADMIN_TOKEN and panel session required" });
+        return;
+      }
+      if (!MODELS_DB) {
+        jsonResponse(res, 503, { error: "sqlite unavailable" });
+        return;
+      }
+      const now = Date.now();
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const one = (sql, ...args) => {
+        try { return MODELS_DB.prepare(sql).get(...args) || {}; } catch (_) { return {}; }
+      };
+      const many = (sql, ...args) => {
+        try { return MODELS_DB.prepare(sql).all(...args); } catch (_) { return []; }
+      };
+      const n = (value) => Number(value || 0);
+      const u = one(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN status = 'active' AND enabled = 1 THEN 1 ELSE 0 END) AS active,
+                SUM(CASE WHEN status = 'inactive' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN is_admin = 1 OR role = 'admin' THEN 1 ELSE 0 END) AS admins,
+                SUM(CASE WHEN api_expires_at > 0 AND api_expires_at < ? THEN 1 ELSE 0 END) AS expired,
+                COALESCE(SUM(api_used), 0) AS api_used
+         FROM users`,
+        now,
+      );
+      const s = one(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END) AS active,
+                SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END) AS verified
+         FROM sessions`,
+        now,
+      );
+      const r = one(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END) AS ok,
+                SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS failed,
+                COALESCE(AVG(elapsed_ms), 0) AS avg_ms,
+                COALESCE(SUM(total_tokens), 0) AS tokens,
+                SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END) AS today
+         FROM request_log`,
+        todayStart.getTime(),
+      );
+      const providers = many(
+        `SELECT provider, requests, errors, last_used FROM provider_stats
+         ORDER BY requests DESC LIMIT 10`,
+      );
+      const models = many(
+        `SELECT model, provider, requests, errors, last_used FROM model_stats
+         ORDER BY requests DESC LIMIT 12`,
+      );
+      const perUser = many(
+        `SELECT id, name, email, role, is_admin, status, enabled, api_limit, api_used,
+                api_expires_at, last_ip, device_info, last_seen, token_prefix,
+                (SELECT COUNT(*) FROM sessions xs WHERE xs.user_id = users.id) AS session_count
+         FROM users ORDER BY api_used DESC, id ASC LIMIT 200`,
+      );
+      const perSession = many(
+        `SELECT s.id, s.user_id, u.name, u.email, s.created_at, s.expires_at,
+                s.verified, s.last_seen, s.ip, s.user_agent, s.device_info
+         FROM sessions s LEFT JOIN users u ON u.id = s.user_id
+         ORDER BY s.created_at DESC LIMIT 50`,
+      );
+      jsonResponse(res, 200, {
+        ok: true,
+        generated_at: now,
+        users: {
+          total: n(u.total),
+          active: n(u.active),
+          pending: n(u.pending),
+          admins: n(u.admins),
+          expired: n(u.expired),
+          api_used: n(u.api_used),
+        },
+        sessions: {
+          total: n(s.total),
+          active: n(s.active),
+          verified: n(s.verified),
+        },
+        requests: {
+          total: n(r.total),
+          ok: n(r.ok),
+          failed: n(r.failed),
+          today: n(r.today),
+          avg_ms: Math.round(n(r.avg_ms)),
+          tokens: n(r.tokens),
+        },
+        providers,
+        models,
+        per_user: perUser,
+        per_session: perSession,
+      });
+      return;
+    }
+
+    // ─── /api/admin/users/:id/api-key — copy or rotate in place ──
+    if (
+      url.startsWith("/api/admin/users/") &&
+      url.endsWith("/api-key") &&
+      (method === "GET" || method === "POST")
+    ) {
+      if (!adminRouteAuthorized(req)) {
+        jsonResponse(res, 401, { error: "Unauthorized: ADMIN_TOKEN and panel session required" });
+        return;
+      }
+      if (!MODELS_DB) {
+        jsonResponse(res, 503, { error: "sqlite unavailable" });
+        return;
+      }
+      const id = parseInt(
+        decodeURIComponent(
+          url.slice("/api/admin/users/".length).replace(/\/api-key$/, ""),
+        ),
+        10,
+      );
+      if (!id) { jsonResponse(res, 400, { error: "invalid user id" }); return; }
+      const existing = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      if (!existing) { jsonResponse(res, 404, { error: "user not found" }); return; }
+      if (method === "GET") {
+        if (!existing.api_key_enc) {
+          jsonResponse(res, 409, {
+            error: "API key was created before copy support; rotate it once to enable copy",
+            code: "KEY_NOT_RECOVERABLE",
+          });
+          return;
+        }
+        const key = usersAuth.decryptSecret(existing.api_key_enc);
+        if (!key) {
+          jsonResponse(res, 409, {
+            error: "API key copy cannot be decrypted; set ZC_SECRET and rotate the key",
+            code: "KEY_DECRYPT_FAILED",
+          });
+          return;
+        }
+        jsonResponse(res, 200, {
+          ok: true,
+          id,
+          api_key: key,
+          token_prefix: existing.token_prefix,
+          curl: usersAuth.buildCurl({
+            baseUrl: publicBaseUrl(),
+            apiKey: key,
+            model: usersAuth.resolveCurlModel({ db: MODELS_DB, smartRoute }),
+          }),
+        });
+        return;
+      }
+      const body = await readBody(req);
+      let a;
+      try { a = body ? JSON.parse(body) : {}; } catch (e) {
+        jsonResponse(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      const requested = String(a.api_key || "").trim();
+      const apiKey = requested || usersAuth.generateApiKey();
+      if (apiKey.length < 8) {
+        jsonResponse(res, 400, { error: "api_key must be at least 8 characters" });
+        return;
+      }
+      const hash = usersAuth.hashApiKey(apiKey);
+      const duplicate = MODELS_DB.prepare(
+        "SELECT id FROM users WHERE api_key = ? AND id <> ?",
+      ).get(hash, id);
+      if (duplicate) {
+        jsonResponse(res, 409, { error: "API key already belongs to another user" });
+        return;
+      }
+      const now = Date.now();
+      MODELS_DB.prepare(
+        `UPDATE users SET api_key = ?, api_key_enc = ?, token_prefix = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(hash, usersAuth.encryptSecret(apiKey), apiKey.slice(0, 12) + "…", now, id);
+      const row = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      log("INFO", "USER_API_KEY_ROTATED", { id, custom: !!requested });
+      jsonResponse(res, 200, {
+        ok: true,
+        rotated: !requested,
+        api_key: apiKey,
+        token_prefix: row.token_prefix,
+        user: usersAuth.publicUser(row),
+        curl: usersAuth.buildCurl({
+          baseUrl: publicBaseUrl(),
+          apiKey,
+          model: usersAuth.resolveCurlModel({ preferred: String(a.model || ""), db: MODELS_DB, smartRoute }),
+        }),
+      });
+      return;
+    }
+
+    // ─── POST /api/admin/users/:id/expire — sessions or permanent ──
+    if (url.startsWith("/api/admin/users/") && url.endsWith("/expire") && method === "POST") {
+      if (!adminRouteAuthorized(req)) {
+        jsonResponse(res, 401, { error: "Unauthorized: ADMIN_TOKEN and panel session required" });
+        return;
+      }
+      if (!MODELS_DB) {
+        jsonResponse(res, 503, { error: "sqlite unavailable" });
+        return;
+      }
+      const id = parseInt(
+        decodeURIComponent(url.slice("/api/admin/users/".length).replace(/\/expire$/, "")),
+        10,
+      );
+      if (!id) { jsonResponse(res, 400, { error: "invalid user id" }); return; }
+      const existing = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      if (!existing) { jsonResponse(res, 404, { error: "user not found" }); return; }
+      const body = await readBody(req);
+      let a;
+      try { a = body ? JSON.parse(body) : {}; } catch (e) {
+        jsonResponse(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      const scope = String(a.scope || "sessions").toLowerCase();
+      let revoked = 0;
+      if (scope === "session") {
+        const sessionId = String(a.session_id || "").trim();
+        if (!sessionId) {
+          jsonResponse(res, 400, { error: "session_id is required for scope=session" });
+          return;
+        }
+        revoked = revokeUserSessions(id, sessionId);
+      } else if (scope === "sessions") {
+        revoked = revokeUserSessions(id);
+      } else if (scope === "permanent") {
+        revoked = revokeUserSessions(id);
+        MODELS_DB.prepare(
+          "UPDATE users SET status = 'inactive', enabled = 0, updated_at = ? WHERE id = ?",
+        ).run(Date.now(), id);
+      } else {
+        jsonResponse(res, 400, { error: "scope must be session, sessions or permanent" });
+        return;
+      }
+      const row = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      log("INFO", "USER_EXPIRED", { id, scope, revoked });
+      jsonResponse(res, 200, {
+        ok: true,
+        scope,
+        revoked_sessions: revoked,
+        user: usersAuth.publicUser(row),
+      });
+      return;
+    }
+
+    // ─── POST /api/admin/users/:id/reset-password — hash-only reset ──
+    if (
+      url.startsWith("/api/admin/users/") &&
+      url.endsWith("/reset-password") &&
+      method === "POST"
+    ) {
+      if (!adminRouteAuthorized(req)) {
+        jsonResponse(res, 401, { error: "Unauthorized: ADMIN_TOKEN and panel session required" });
+        return;
+      }
+      if (!MODELS_DB) {
+        jsonResponse(res, 503, { error: "sqlite unavailable" });
+        return;
+      }
+      const id = parseInt(
+        decodeURIComponent(
+          url.slice("/api/admin/users/".length).replace(/\/reset-password$/, ""),
+        ),
+        10,
+      );
+      if (!id) { jsonResponse(res, 400, { error: "invalid user id" }); return; }
+      const existing = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      if (!existing) { jsonResponse(res, 404, { error: "user not found" }); return; }
+      const body = await readBody(req);
+      let a;
+      try { a = body ? JSON.parse(body) : {}; } catch (e) {
+        jsonResponse(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      const requested = String(a.password || "");
+      if (requested && requested.length < 8) {
+        jsonResponse(res, 400, { error: "password must be at least 8 characters" });
+        return;
+      }
+      const now = Date.now();
+      // A password change always invalidates existing sessions.
+      const revoked = revokeUserSessions(id);
+      const password = requested || usersAuth.generatePassword(16);
+      MODELS_DB.prepare(
+        `UPDATE users SET password_hash = ?, password_reset_at = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(usersAuth.hashPassword(password), now, now, id);
+      const row = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      log("INFO", "USER_PASSWORD_RESET", { id, custom: !!requested, revoked });
+      jsonResponse(res, 200, {
+        ok: true,
+        id,
+        password,
+        password_reset_at: now,
+        revoked_sessions: revoked,
+        user: usersAuth.publicUser(row),
+        note: "Password shown once. Only the scrypt hash is stored; add SMTP later to email it at reset time.",
+      });
+      return;
+    }
+
+    // ─── UI-1: /api/admin/users/:id — update profile/limits/role ──
     if (url.startsWith("/api/admin/users/") && method === "PUT") {
       if (!adminRouteAuthorized(req)) {
         jsonResponse(res, 401, { error: "Unauthorized: ADMIN_TOKEN and panel session required" });
@@ -16216,22 +18337,94 @@ const handleHttpRequest = async (req, res) => {
       if (!id) { jsonResponse(res, 400, { error: "invalid user id" }); return; }
       const body = await readBody(req);
       let a;
-      try { a = JSON.parse(body); } catch (e) {
+      try { a = body ? JSON.parse(body) : {}; } catch (e) {
         jsonResponse(res, 400, { error: "Invalid JSON" });
         return;
       }
+      const existing = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      if (!existing) { jsonResponse(res, 404, { error: "user not found" }); return; }
       const sets = [];
       const vals = [];
-      if (a.name !== undefined) { sets.push("name = ?"); vals.push(String(a.name).trim()); }
-      if (a.enabled !== undefined) { sets.push("enabled = ?"); vals.push(a.enabled ? 1 : 0); }
-      if (a.token_limit !== undefined) { sets.push("token_limit = ?"); vals.push(Math.max(0, parseInt(a.token_limit, 10) || 0)); }
-      if (a.valid_days !== undefined) { sets.push("valid_days = ?"); vals.push(Math.max(0, parseInt(a.valid_days, 10) || 0)); }
-      if (a.expires_at !== undefined) { sets.push("expires_at = ?"); vals.push(parseInt(a.expires_at, 10) || 0); }
+      const add = (column, value) => {
+        // Keep the LAST value for a column (admin overrides win, no duplicate SET).
+        const needle = column + " = ?";
+        for (let i = sets.length - 1; i >= 0; i--) {
+          if (sets[i] === needle) {
+            sets.splice(i, 1);
+            vals.splice(i, 1);
+          }
+        }
+        sets.push(needle);
+        vals.push(value);
+      };
+      if (a.name !== undefined) add("name", String(a.name).trim());
+      if (a.email !== undefined) {
+        const email = usersAuth.normalizeEmail(a.email);
+        if (email && !usersAuth.isValidEmail(email)) {
+          jsonResponse(res, 400, { error: "valid email is required" });
+          return;
+        }
+        if (email) {
+          const duplicate = MODELS_DB.prepare(
+            "SELECT id FROM users WHERE email = ? AND email <> '' AND id <> ?",
+          ).get(email, id);
+          if (duplicate) {
+            jsonResponse(res, 409, { error: "email already registered" });
+            return;
+          }
+        }
+        add("email", email);
+      }
+      if (a.phone !== undefined) add("phone", String(a.phone || "").trim());
+      if (a.password !== undefined && String(a.password)) {
+        add("password_hash", usersAuth.hashPassword(String(a.password)));
+      }
+      let role = existing.role || "user";
+      if (a.role !== undefined) {
+        role = String(a.role).trim().toLowerCase() === "admin" ? "admin" : "user";
+        add("role", role);
+      }
+      let admin = role === "admin";
+      const adminId = parseInt(process.env.ADMIN_USER_ID, 10);
+      if (Number.isFinite(adminId) && adminId > 0 && id === adminId) admin = true;
+      if (a.is_admin !== undefined) admin = !!a.is_admin || admin;
+      if (a.role !== undefined || a.is_admin !== undefined) add("is_admin", admin ? 1 : 0);
+      if (a.status !== undefined) {
+        const status = String(a.status).toLowerCase() === "inactive" ? "inactive" : "active";
+        add("status", status);
+        add("enabled", status === "active" ? 1 : 0);
+      }
+      if (a.enabled !== undefined) add("enabled", a.enabled ? 1 : 0);
+      if (a.api_limit !== undefined) add("api_limit", Math.max(0, parseInt(a.api_limit, 10) || 0));
+      if (a.token_limit !== undefined) add("token_limit", Math.max(0, parseInt(a.token_limit, 10) || 0));
+      if (a.valid_days !== undefined) add("valid_days", Math.max(0, parseInt(a.valid_days, 10) || 0));
+      if (a.days !== undefined || a.start_date !== undefined || a.date !== undefined) {
+        const expiry = usersAuth.computeExpiry(
+          a.start_date !== undefined ? a.start_date : a.date,
+          a.days !== undefined ? a.days : a.valid_days,
+        );
+        add("api_expires_at", expiry);
+        add("expires_at", expiry);
+      } else {
+        if (a.api_expires_at !== undefined) add("api_expires_at", Math.max(0, parseInt(a.api_expires_at, 10) || 0));
+        if (a.expires_at !== undefined) add("expires_at", Math.max(0, parseInt(a.expires_at, 10) || 0));
+      }
+      // Admins are always unlimited, whatever the request asked for.
+      if (admin) {
+        add("api_limit", 0);
+        add("token_limit", 0);
+        add("api_expires_at", 0);
+        add("expires_at", 0);
+        add("valid_days", 0);
+        add("status", "active");
+        add("enabled", 1);
+      }
       if (sets.length === 0) { jsonResponse(res, 400, { error: "nothing to update" }); return; }
+      add("updated_at", Date.now());
       vals.push(id);
       MODELS_DB.prepare(`UPDATE users SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
-      const row = MODELS_DB.prepare("SELECT id, name, enabled, token_limit, valid_days, token_used, expires_at, created_at FROM users WHERE id = ?").get(id);
-      jsonResponse(res, 200, { ok: true, user: row });
+      const row = MODELS_DB.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      jsonResponse(res, 200, { ok: true, user: usersAuth.publicUser(row) });
       return;
     }
 
@@ -16295,6 +18488,7 @@ const handleHttpRequest = async (req, res) => {
         return;
       }
       if (mAuth.ok === true) {
+        touchUserAccess(mAuth.user, req);
         const lim = checkUserLimits(mAuth.user);
         if (!lim.ok) {
           jsonResponse(res, 403, {
@@ -16303,6 +18497,70 @@ const handleHttpRequest = async (req, res) => {
           return;
         }
         bumpUserUsage(mAuth.user);
+      }
+
+      // Project-bound mission execution: same X-Project-Id contract as the
+      // chat route, so the browser can run any agent inside a project.
+      const missionProjectId = String(req.headers["x-project-id"] || "").trim();
+      if (missionProjectId) {
+        const projectRow = projectsStore.get(MODELS_DB, missionProjectId);
+        if (!projectRow) {
+          jsonResponse(res, 404, {
+            error: {
+              message: "Unknown project id: " + missionProjectId,
+              type: "invalid_request_error",
+              code: "project_not_found",
+            },
+          });
+          return;
+        }
+        const callerId =
+          mAuth.ok === true && mAuth.user ? Number(mAuth.user.id) || 0 : 0;
+        if (
+          !adminAuthorized(req) &&
+          Number(projectRow.user_id) > 0 &&
+          callerId !== Number(projectRow.user_id)
+        ) {
+          jsonResponse(res, 403, {
+            error: {
+              message: "Project belongs to another user",
+              type: "invalid_request_error",
+              code: "project_forbidden",
+            },
+          });
+          return;
+        }
+        if (!sessionId) {
+          jsonResponse(res, 400, {
+            error: {
+              message:
+                "session_id is required for a project-bound mission; refusing to switch the global workspace",
+              type: "invalid_request_error",
+              code: "session_id_required",
+            },
+          });
+          return;
+        }
+        sessionDirs.set(String(sessionId), projectRow.path);
+        recordSessionTouch(String(sessionId), {
+          editor: "browser",
+          agent: parsed.model || "mission",
+          conversation_id: String(sessionId),
+          working_dir: projectRow.path,
+          working_dir_id: sessionRegistry.workingDirIdFor(projectRow.path),
+          workspace_id: sessionRegistry.workingDirIdFor(projectRow.path),
+          transport: "http",
+          user_id: Number(projectRow.user_id) || 0,
+          agent_id: parsed.model || "mission",
+        });
+        watchWorkspaceForContext(projectRow.path);
+        log("INFO", "PROJECT_BOUND", {
+          project: projectRow.id,
+          name: projectRow.name,
+          dir: projectRow.path,
+          session: String(sessionId).slice(0, 24),
+          source: "x-project-id+mission",
+        });
       }
 
       // Mission sees the full catalog, so privileged tools run in-process.
@@ -16602,19 +18860,11 @@ const handleHttpRequest = async (req, res) => {
       const domains = Object.keys(RATE_LIMIT_STATES);
       const rateLimitStatus = {};
       for (const domain of domains) {
-        const state = RATE_LIMIT_STATES[domain];
-        rateLimitStatus[domain] = {
-          limited: state.limited,
-          provider: state.provider,
-          model: state.model,
-          detectedAt: state.detectedAt
-            ? new Date(state.detectedAt).toISOString()
-            : null,
-          cooldownMs: state.cooldownMs,
-          remainingMs: state.limited
-            ? Math.max(0, state.cooldownMs - (Date.now() - state.detectedAt))
-            : 0,
-        };
+        const state = getRateLimitState(domain);
+        rateLimitStatus[domain] = Object.assign(
+          getRateLimitStatus(domain),
+          { cooldownMs: state.cooldownMs },
+        );
       }
       jsonResponse(res, 200, {
         limits: rateLimitStatus,
@@ -16685,6 +18935,91 @@ const handleHttpRequest = async (req, res) => {
           remaining: sseClients.size,
         });
       });
+      return;
+    }
+
+    // ─── DELETE /mcp (terminate a session) ───────────────────
+    // MCP 2025-03-26: a client MAY DELETE its session to say it is done.
+    // Without this handler a reconnect could only overwrite the client entry
+    // (and nothing decremented the connection counter), so OpenCode's repeated
+    // reconnects left sessions_active stuck. Termination is idempotent enough
+    // to be safe: an unknown well-formed id is 404, a missing/malformed id is
+    // 400, and a known id removes the client from memory and the persisted
+    // registry before answering 204.
+    if (url === "/mcp" && method === "DELETE") {
+      const sessionId = String(req.headers["mcp-session-id"] || "").trim();
+      if (!sessionId || !mcpProtocol.SESSION_ID_PATTERN.test(sessionId)) {
+        log("WARN", "MCP_SESSION_DELETE_REJECTED", {
+          reason: "invalid or missing session id",
+          session: sessionId.slice(0, 80),
+        });
+        jsonResponse(res, 400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: "Invalid or missing Mcp-Session-Id",
+          },
+        });
+        return;
+      }
+
+      let removed = 0;
+      for (const [name, data] of mcpClients) {
+        if (data && data.session_id === sessionId) {
+          mcpClients.delete(name);
+          removed += 1;
+        }
+      }
+      // Persisted registry: drop the row too, otherwise a restart would
+      // resurrect a client the operator already closed.
+      const saved = readClients();
+      const kept = saved.filter((c) => c && c.session_id !== sessionId);
+      const persistedRemoved = kept.length !== saved.length;
+      if (persistedRemoved) writeClients(kept);
+      if (removed > 0) {
+        mcpActiveConnections = Math.max(0, mcpActiveConnections - removed);
+      }
+
+      // The same id can also name an HTTP/MCP session-registry row. Close it
+      // through the registry instead of editing sessions.json by hand. A
+      // persisted client row removal also counts: "registry_closed" reports
+      // whether the client ledger actually dropped the row.
+      let registryClosed = persistedRemoved;
+      try {
+        const row = getSession(sessionId);
+        if (row) {
+          updateSession(sessionId, {
+            status: "closed",
+            closed_at: new Date().toISOString(),
+          });
+          flushAllSessions();
+          activeSessions.delete(sessionId);
+          registryClosed = true;
+        }
+      } catch (e) {
+        log("WARN", "MCP_SESSION_REGISTRY_CLOSE_FAILED", { error: e.message });
+      }
+
+      log("INFO", "MCP_SESSION_TERMINATED", {
+        session: sessionId.slice(0, 24),
+        clients_removed: removed,
+        registry_closed: registryClosed,
+        remaining_clients: mcpClients.size,
+        active_connections: mcpActiveConnections,
+      });
+
+      if (removed === 0 && !registryClosed) {
+        jsonResponse(res, 404, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32001, message: "Session not found" },
+        });
+        return;
+      }
+
+      res.writeHead(204, { "Mcp-Session-Id": sessionId });
+      res.end();
       return;
     }
 
@@ -17198,8 +19533,22 @@ function handleWebSocketUpgrade(req, socket, head) {
         for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i % 4];
       buffer = buffer.slice(offset + payloadLength);
 
-      if (opcode === 0x01) handleWSMessage(socket, payload.toString());
-      else if (opcode === 0x08) {
+      if (opcode === 0x01) {
+        // One frame may carry a single object, a batch array, or two
+        // concatenated JSON documents. Parse tolerantly and log a stray text
+        // frame once at WARN instead of turning it into a WS_PARSE ERROR.
+        const parsed = wsParse.parseWsMessages(payload.toString());
+        if (parsed.reason !== "ok" && parsed.reason !== "empty") {
+          log("WARN", "WS_NON_JSON", {
+            reason: parsed.reason,
+            bytes: payload.length,
+            preview: payload.toString().slice(0, 80),
+          });
+        }
+        for (const message of parsed.messages) {
+          handleWSMessage(socket, message);
+        }
+      } else if (opcode === 0x08) {
         socket.end();
         return;
       } else if (opcode === 0x09) sendWSFrame(socket, 0x8a, payload);
@@ -17233,7 +19582,12 @@ function sendWSFrame(socket, opcode, payload) {
 
 async function handleWSMessage(socket, message) {
   try {
-    const data = JSON.parse(message);
+    const data =
+      typeof message === "string" ? JSON.parse(message) : message;
+    if (!data || typeof data !== "object") {
+      log("WARN", "WS_NON_JSON", { reason: "not-an-object" });
+      return;
+    }
     switch (data.type) {
       case "auth": {
         const authToken = data.token || "";
@@ -17350,6 +19704,14 @@ server.on("upgrade", handleWebSocketUpgrade);
 
 // Handle malformed HTTP (e.g., HTTP/2 preface from Java/IntelliJ clients)
 server.on("clientError", (err, socket) => {
+  // A client abort (RST / EPIPE) is an expected close, not a parse error: the
+  // peer is gone, so a 400 would be written into a dead socket and a WARN would
+  // bury real malformed-request errors.
+  if (isClientAbort(err)) {
+    log("DEBUG", "CLIENT_ABORT", { code: err.code, transport: "http" });
+    if (socket && !socket.destroyed) socket.destroy();
+    return;
+  }
   log("WARN", "CLIENT_ERROR", { error: err.message });
   if (socket.writable) {
     socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
@@ -17448,6 +19810,11 @@ h2cServer.on("streamError", (err, stream) => {
   }
 });
 h2cServer.on("clientError", (err, socket) => {
+  if (isClientAbort(err)) {
+    log("DEBUG", "CLIENT_ABORT", { code: err.code, transport: "h2c" });
+    if (socket && !socket.destroyed) socket.destroy();
+    return;
+  }
   log("WARN", "HTTP2_CLIENT_ERROR", { error: err.message, transport: "h2c" });
   if (socket && socket.writable) socket.end();
   else if (socket) socket.destroy();
@@ -17574,15 +19941,32 @@ async function init() {
   const watchdog = new watchdogModule.Watchdog({
     intervalMs: WATCHDOG_INTERVAL_MS,
   });
+  // Boot prune: drop rows that already expired while the process was down,
+  // so a restart never starts with a zombie ledger.
+  try {
+    const remaining = cleanExpired().length;
+    log("INFO", "SESSION_BOOT_PRUNE", {
+      remaining,
+      ttl_ms: SESSION_TTL_MS,
+    });
+  } catch (e) {
+    log("WARN", "SESSION_BOOT_PRUNE_FAILED", { error: e.message });
+  }
   watchdog.startHeartbeat({
     intervalMs: WATCHDOG_INTERVAL_MS,
     onBeat: () => {
       const uptime = Math.floor((Date.now() - STATS.startTime) / 1000);
       const sessions = cleanExpired().length;
+      const sessionsRows = readSessions().length;
       const memUsed = process.memoryUsage();
       log("INFO", "HEARTBEAT", {
         uptime_sec: uptime,
-        sessions_active: sessions,
+        // sessions.json only holds registry rows. A live MCP transport is an
+        // active session too, so the heartbeat must never report 0 while
+        // sessions_live is non-zero.
+        sessions_active: Math.max(sessions, mcpActiveConnections),
+        sessions_live: mcpActiveConnections,
+        sessions_rows: sessionsRows,
         total_requests: STATS.totalRequests,
         agents: AGENTS.length,
         rss_mb: Math.round(memUsed.rss / 1024 / 1024),
@@ -18128,6 +20512,16 @@ async function injectContext(sessionId, projectDir, agentId) {
   ]
     .filter(Boolean)
     .join("\n\n");
+
+  log("INFO", "CONTEXT_BUDGET_INJECT", {
+    projectDir,
+    ssot_loaded: !!context.ssot,
+    syllabus_loaded: !!context.syllabus,
+    ssot_excerpt_chars: context.ssotExcerpt.length,
+    syllabus_excerpt_chars: context.syllabusExcerpt.length,
+    total_chars: merged.length,
+    estimated_tokens: Math.ceil(merged.length / 4),
+  });
 
   return {
     raw: context,

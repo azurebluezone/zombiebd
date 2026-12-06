@@ -11,7 +11,7 @@
  *
  * The gate:
  *   1. Scans tests/*.js for the api.js spawn form and requires APP_ROOT or
- *      MISSIONBARISAL_DIR in every match; the four known offenders must use
+ *      MISSIONBARISAL_DIR in every match; the known offenders must use
  *      `APP_ROOT: TMP`.
  *   2. Hashes the live .missionbarisal/mcp-config.json.
  *   3. Runs the four previously polluting suites in parallel (bounded time).
@@ -34,10 +34,10 @@ const LIVE_CONFIG = path.join(ROOT, ".missionbarisal", "mcp-config.json");
 const SUITE_TIMEOUT_MS = 100000;
 
 const TARGETS = [
-  "tests/provider-suite-check.js",
   "tests/transport-suite.js",
   "tests/cwd-db-repair-check.js",
-  "tests/provider-matrix-check.js",
+  "tests/provider-env-lock-check.js",
+  "tests/admin-panel-ops-check.js",
 ];
 
 let passed = 0;
@@ -139,7 +139,7 @@ function runSuite(rel) {
     assert.deepStrictEqual(missing, [], "not isolated: " + missing.join(", "));
   });
 
-  await expectAsync("the four known offenders pin APP_ROOT to their temp root", async () => {
+  await expectAsync("the known offenders pin APP_ROOT to their temp root", async () => {
     for (const rel of TARGETS) {
       assert.ok(files.includes(rel), rel + " no longer spawns api.js");
       const source = fs.readFileSync(path.join(ROOT, rel), "utf8");

@@ -16,9 +16,6 @@
 //               tools: [{functionDeclarations:[…]}] with a Schema SUBSET,
 //               history: functionCall / functionResponse parts,
 //               result part: {functionResponse:{name,response:{…}}}
-//   [opencode]  OpenAI dialect on the wire; its headers live in
-//               provider/opencode.js — never in api.js.
-//
 // DIVISION OF LABOUR (project rule):
 //   • The register decides WHETHER tools may be sent (DB capability gate —
 //     no hardcoded model names anywhere).
@@ -49,15 +46,6 @@ const SPECS = {
   groq: {
     doc: "https://console.groq.com/docs/tool-use/overview",
     dialect: "groq",
-    args: "json-string",
-    toolsField: "chat-style",
-    history: "chat-style",
-    toTools: function (tools) { return tools; },
-    toMessages: function (messages) { return messages; },
-  },
-  opencode: {
-    doc: "https://opencode.ai/docs",
-    dialect: "openai",
     args: "json-string",
     toolsField: "chat-style",
     history: "chat-style",

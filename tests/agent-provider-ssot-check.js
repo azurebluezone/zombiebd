@@ -464,7 +464,7 @@ run("system prompt sends a workspace label, not an absolute host path", () => {
     agent: { id: "code-guru", name: "Code Guru", role: "architecture", persona },
     session: {
       persona,
-      workspace: "path.join(path.sep, "home", "example", "secret-project")",
+      workspace: path.join(path.sep, "home", "example", "secret-project"),
       system_identity: { name: "ZombieCoder", type: "development", domain: "localhost" },
       os: {
         os: "Linux",
@@ -524,9 +524,15 @@ run("custom egress headers are provider-native and explicitly allowlisted", () =
   // These are provider-owned headers, not internal ZombieCoder markers:
   // Gemini auth and Groq's documented app title. Client identity is never
   // impersonated.
+  //
+  // x-zc-upstream-provider is different: it is a response header emitted by
+  // the local bridge to report which backend actually answered. The gateway
+  // only reads it (provider/openai.js), never sends it upstream. Allowlisting
+  // the name here is honest; hiding the read would only evade the scan.
   const allowed = new Set([
     "x-goog-api-key",
     "x-title",
+    "x-zc-upstream-provider",
   ]);
   const found = new Set();
   for (const relative of files) {

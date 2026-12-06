@@ -18,11 +18,12 @@
  *      /api/admin/agents still work
  *   5. the panel source carries no hardcoded agent-count fallback and no
  *      synthesized persona; index.html declares web-chat
- *   6. POST /api/admin/agents maps doc-king to lfm3:1.7b: persona is
- *      preserved, a real chat request returns content with x-zc-chat-*
- *      headers and no swap_notice, and request_log/model_stats record the
- *      new model on the provider that actually served it (response header
- *      + live provider list, not hardcoded)
+ *   6. POST /api/admin/agents maps doc-king to a model advertised by the
+ *      live catalog: persona is preserved, a real chat request returns
+ *      content with x-zc-chat-* headers and no swap_notice, and
+ *      request_log/model_stats record the new model on the provider that
+ *      actually served it (response header + live provider list, not
+ *      hardcoded)
  *   7. the original mapping and persona are restored
  */
 
@@ -47,10 +48,10 @@ const ADMIN_SRC = path.join(ROOT, "public", "admin.html");
 const ADMIN_DIST = path.join(ROOT, "dist", "public", "admin.html");
 const INDEX_SRC = path.join(ROOT, "public", "index.html");
 const AGENT_ID = "doc-king";
-// Fast local model advertised by BOTH bridge (priority 8) and ollama
-// (priority 9), so attribution still has to choose between them, while the
-// non-reasoning 1.7B model keeps the gate inside the 120s close cap.
-const NEW_MODEL = "lfm3:1.7b";
+// Fast local model advertised by BOTH bridge (priority 9) and ollama
+// (priority 1), so attribution still has to choose between them. The
+// installed catalog changes over time; use a model that is live on both.
+const NEW_MODEL = "qwen2.5:1.5b";
 let PANEL_COOKIE = "";
 
 function die(message) {

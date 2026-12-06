@@ -12,13 +12,17 @@ sahon.zip
 
 # dist/ is a generated artifact and may contain a copied .env (secrets).
 dist/
+dist.prev/
 data/
 logs/
 cache/
 locks/
+# per-user projects: user code and its own .env can live here
+workspaces/
 .zombiecoder/
 .zombie/
 .missionbarisal/
+.ai/
 node_modules/
 # symlinked node_modules (dir pattern misses symlinks — they are files to git)
 node_modules
@@ -34,8 +38,12 @@ external mcp/servers.json
 
 # ── এডিটর/OS ──
 .vscode/
+.idea/
+*.iml
 .DS_Store
 *.swp
+*.swo
+*~
 !registry.db
 !skills/skills.db
 
@@ -45,14 +53,8 @@ unnecessary/
 *.zip
 
 # cleanup added
-dist/
-*.bak
-*.bak-*
-*~
 *.orig
 *.old
-*.swp
-*.swo
 __pycache__/
 *.pyc
 .mcp.json

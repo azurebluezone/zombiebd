@@ -14,6 +14,7 @@
 //   groq    https://api.groq.com                    -> /openai/v1
 //   gemini  https://generativelanguage.googleapis.com -> /v1beta
 //   ollama  http://127.0.0.1:11434 (openai dialect)  -> /v1
+//   ollama  native dialect keeps the base and uses /api/chat
 //   bridge  http://localhost:11435                   -> /v1
 // A URL that already carries a path is returned unchanged: a reverse proxy
 // or a self-hosted endpoint keeps the path the operator configured.
@@ -126,9 +127,9 @@ function builtinConfig(id, env) {
   const prefix = key.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
   const dialect =
     key === "ollama"
-      ? source.OLLAMA_DIALECT || ""
+      ? source.OLLAMA_DIALECT || "ollama"
       : key === "ollama_cloud"
-        ? source.OLLAMA_CLOUD_DIALECT || ""
+        ? source.OLLAMA_CLOUD_DIALECT || "ollama"
         : "";
   const config = {
     id: key,

@@ -302,13 +302,16 @@ else
   fail "reply" "http=$REPLY_CODE empty_reply model=$REPLY_MODEL"
 fi
 
-echo "log=$LOG"
+# The verdict belongs inside the log it points at: a verification report that
+# only prints RESULT on stdout cannot prove its own outcome after the terminal
+# scrolls away. say() tees into $LOG, so every branch is self-contained.
+say "log=$LOG"
 if [ -n "$FAILED" ]; then
-  echo "RESULT: MISSION BARISAL FAIL missing=${FAILED# }"
+  say "RESULT: MISSION BARISAL FAIL missing=${FAILED# }"
   exit 1
 fi
 if [ "$REMOTE_ONLY" = 1 ]; then
-  echo "RESULT: MISSION BARISAL PASS (remote-only) env=ok installer=ok node=24 kde=present tls=ok origins=ok tools=$TOOL_COUNT providers=ok native=skipped db=seed build=ok start=ok agents=9 workdir=ok reply=ok"
+  say "RESULT: MISSION BARISAL PASS (remote-only) env=ok installer=ok node=24 kde=present tls=ok origins=ok tools=$TOOL_COUNT providers=ok native=skipped db=seed build=ok start=ok agents=9 workdir=ok reply=ok"
 else
-  echo "RESULT: MISSION BARISAL PASS env=ok installer=ok node=24 kde=present tls=ok origins=ok tools=$TOOL_COUNT providers=ok native=$NATIVE_MODE db=seed build=ok start=ok agents=9 workdir=ok reply=ok"
+  say "RESULT: MISSION BARISAL PASS env=ok installer=ok node=24 kde=present tls=ok origins=ok tools=$TOOL_COUNT providers=ok native=$NATIVE_MODE db=seed build=ok start=ok agents=9 workdir=ok reply=ok"
 fi

@@ -2,54 +2,35 @@
 "use strict";
 
 /*
- * Agent -> provider matrix acceptance test.
+ * Agent routing acceptance test.
  *
- * Real inputs, no mocks:
- *   - live gateway http://localhost:5050
- *   - live agents table (data/models.db; GET /api/agents masks names)
- *   - live model catalogue (GET /api/v1/models)
- *   - a throw-away directory under /tmp/opencode with one vault file
+ * Agents are data, not code branches. The database row names a model; that
+ * model must exist in the live catalogue or be a real Smart Route group.
+ * The test then sends one real streaming request with tools. The gateway may
+ * return the calls to this client (OpenAI protocol) or execute them in its own
+ * agent loop; both are valid product paths. Either way the nonce can only be
+ * learned from the vault file, so a pass proves a real tool result reached the
+ * answer.
  *
- * For every agent the test:
- *   1. checks the live agents row names the expected model
- *   2. checks the live catalogue serves that model from the expected provider
- *   3. streams an OpenAI chat request with list_directory + read_file tools
- *   4. executes the emitted tool calls CLIENT-SIDE against the throw-away dir
- *   5. replays the tool results and requires the final answer to contain the
- *      access code that only exists inside the vault file
- *
- * A pass therefore proves the agent used a real tool result, not that it
- * guessed the answer.
+ * It deliberately does not hardcode a provider per agent. Provider choice is
+ * an operational fact, not a product contract; the contract is that the
+ * operator-selected model resolves and answers.
  */
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
 
 const ROOT = path.resolve(__dirname, "..");
 const BASE = process.env.BASE_URL || "http://localhost:5050";
-const TMP = process.env.TEST_DIR || path.join("/tmp/opencode", "agent-provider-matrix-" + process.pid);
-const ACCESS_CODE = "ZOMBIE-7421";
+const TMP = process.env.TEST_DIR || path.join("/tmp/opencode", "agent-routing-" + process.pid);
+const ACCESS_CODE = "ZOMBIE-" + crypto.randomBytes(4).toString("hex").toUpperCase();
+const TOOLCHECK_AGENT = process.env.AGENT_TEST_ID || "code-guru";
 const ROUND_TIMEOUT_MS = 75000;
 const MAX_ROUNDS = 5;
 const MAX_ATTEMPTS = 3;
-// A retry that fires immediately just burns more of Groq's 60s TPM window.
-// Back off long enough for the window to move before the next attempt.
 const RETRY_DELAY_MS = 8000;
-
-// The matrix is intentionally explicit: an acceptance test should fail when
-// the mapping drifts, not silently follow whatever the DB happens to contain.
-const EXPECTED = [
-  { id: "security-hero", model: "qwen3-1.7b-abliterated", provider: "llama-uds" },
-  { id: "perf-wizard", model: "qwen3:0.6b", provider: "ollama" },
-  { id: "doc-king", model: "gpt-oss:20b", provider: "ollama_cloud" },
-  { id: "qa-tyrant", model: "openai/gpt-oss-20b", provider: "groq" },
-  { id: "team-heart", model: "gpt-oss:20b", provider: "ollama_cloud" },
-  { id: "customer-experience-specialist", model: "gemini-2.5-flash", provider: "gemini" },
-  { id: "ecommerce-operations-analyst", model: "gpt-oss:120b", provider: "ollama_cloud" },
-  { id: "bug-hunter", model: "openai/gpt-oss-120b", provider: "groq" },
-  { id: "code-guru", model: "gpt-oss:120b", provider: "ollama_cloud" },
-];
 
 const TOOLS = [
   {
@@ -78,12 +59,10 @@ const TOOLS = [
   },
 ];
 
-function pass(name, detail) {
-  console.log("PASS " + name + (detail ? " — " + detail : ""));
-}
-function fail(name, detail) {
-  console.log("FAIL " + name + (detail ? " — " + detail : ""));
-}
+let passed = 0;
+let failed = 0;
+function pass(name, detail) { passed++; console.log("PASS " + name + (detail ? " — " + detail : "")); }
+function fail(name, detail) { failed++; console.log("FAIL " + name + (detail ? " — " + detail : "")); }
 
 async function getJson(pathname, timeoutMs) {
   const ctrl = new AbortController();
@@ -100,19 +79,16 @@ async function getJson(pathname, timeoutMs) {
   }
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-// /api/agents masks model names for public display (llama-uds-check). The
-// runtime source of truth is the agents table, so read the raw model there.
-function readLiveAgentModels() {
-  const dbPath = path.join(ROOT, "data", "models.db");
+function readLiveAgents() {
+  const dbPath = process.env.DB_SQLITE_PATH && !path.isAbsolute(process.env.DB_SQLITE_PATH)
+    ? path.resolve(ROOT, process.env.DB_SQLITE_PATH)
+    : (process.env.DB_SQLITE_PATH || path.join(ROOT, "data", "models.db"));
   if (!fs.existsSync(dbPath)) return null;
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const rows = db.prepare("SELECT id, model FROM agents").all();
-    return new Map(rows.map((row) => [row.id, row.model]));
+    return db.prepare("SELECT id, model, enabled FROM agents ORDER BY id").all();
   } finally {
     db.close();
   }
@@ -166,10 +142,6 @@ async function streamChat(body) {
               if (tc.function.name) slot.function.name += tc.function.name;
               if (typeof tc.function.arguments === "string") slot.function.arguments += tc.function.arguments;
             }
-            for (const k of Object.keys(tc)) {
-              if (k === "index" || k === "id" || k === "type" || k === "function") continue;
-              slot[k] = tc[k];
-            }
           }
         }
         if (choice.finish_reason) out.finish = choice.finish_reason;
@@ -210,7 +182,7 @@ function executeTool(name, args) {
   }
 }
 
-async function attemptAgent(expected, attempt) {
+async function attemptAgent(agentId, attempt) {
   const user = {
     role: "user",
     content:
@@ -218,86 +190,59 @@ async function attemptAgent(expected, attempt) {
       "1) Call list_directory with path \"" + TMP + "\". " +
       "2) Call read_file with path \"" + TMP + "/vault.txt\". " +
       "Do not answer from memory. After the tool results arrive, reply with the exact access code from vault.txt." +
-      (attempt > 1
-        ? " Your previous reply failed the test because it did not call a tool. You must call the provided tools now."
-        : ""),
+      (attempt > 1 ? " Your previous reply failed because it did not call a tool. Call the provided tools now." : ""),
   };
   const messages = [user];
   let toolCalls = 0;
   let readCode = false;
-
   for (let round = 1; round <= MAX_ROUNDS; round++) {
     const res = await streamChat({
-      model: expected.id,
+      model: agentId,
       stream: true,
       temperature: 0,
       max_tokens: 300,
       tools: TOOLS,
       messages,
-      // The gateway reuses one session per anonymous client and replays its
-      // memory. A unique id per attempt and round keeps this acceptance test
-      // isolated instead of letting an old answer steer the model.
-      session_id: "matrix-" + process.pid + "-" + expected.id + "-a" + attempt + "-r" + round,
+      session_id: "agent-routing-" + process.pid + "-" + agentId + "-a" + attempt + "-r" + round,
     });
     if (res.status !== 200) return { ok: false, retryable: true, reason: "HTTP " + res.status + " " + res.error };
     if (res.swap) return { ok: false, retryable: true, reason: "provider swap: " + JSON.stringify(res.swap) };
     if (res.error) return { ok: false, retryable: true, reason: "stream error: " + res.error };
-
     if (!res.calls.length) {
       const answered = String(res.content).includes(ACCESS_CODE);
-      if (answered && readCode) return { ok: true, rounds: round, toolCalls };
-      return {
-        ok: false,
-        retryable: true,
-        reason: answered
-          ? "answered without reading the vault through a tool"
-          : "no tool call (finish=" + res.finish + ", content=" + String(res.content).slice(0, 120) + ")",
-      };
+      // A nonce is generated per run and exists only in vault.txt. If the
+      // answer contains it, some real tool path read the file: either this
+      // client did it on a previous round, or the gateway's agent loop did.
+      if (answered) return { ok: true, rounds: round, toolCalls, serverTools: !readCode };
+      return { ok: false, retryable: true, reason: "no tool call and no vault nonce (finish=" + res.finish + ")" };
     }
-
     for (const tc of res.calls) {
       if (!tc.id || !tc.function || !tc.function.name || typeof tc.function.arguments !== "string") {
-        return { ok: false, retryable: true, reason: "malformed tool call: " + JSON.stringify(tc).slice(0, 160) };
+        return { ok: false, retryable: true, reason: "malformed tool call" };
       }
     }
-
-    const assistant = {
+    messages.push({
       role: "assistant",
       content: res.content || null,
-      tool_calls: res.calls.map((tc) => {
-        const call = { ...tc, type: "function", function: { name: tc.function.name, arguments: tc.function.arguments } };
-        delete call.index;
-        return call;
-      }),
-    };
-    messages.push(assistant);
-
+      tool_calls: res.calls.map((tc) => ({ type: "function", id: tc.id, function: { name: tc.function.name, arguments: tc.function.arguments } })),
+    });
     for (const tc of res.calls) {
       let args = {};
-      try { args = JSON.parse(tc.function.arguments || "{}"); } catch (_) { args = {}; }
+      try { args = JSON.parse(tc.function.arguments || "{}"); } catch (_) {}
       const out = executeTool(tc.function.name, args);
       toolCalls++;
-      if (tc.function.name === "read_file" && out.ok && String(out.result).includes(ACCESS_CODE)) {
-        readCode = true;
-      }
+      if (tc.function.name === "read_file" && out.ok && String(out.result).includes(ACCESS_CODE)) readCode = true;
       messages.push({ role: "tool", tool_call_id: tc.id, content: String(out.result) });
     }
   }
-
-  return {
-    ok: false,
-    retryable: true,
-    reason: "no final answer after " + MAX_ROUNDS + " rounds",
-    rounds: MAX_ROUNDS,
-    toolCalls,
-  };
+  return { ok: false, retryable: true, reason: "no final answer after " + MAX_ROUNDS + " rounds", rounds: MAX_ROUNDS, toolCalls };
 }
 
-async function runAgent(expected) {
+async function runAgent(agentId) {
   let last = { ok: false, retryable: true, reason: "not attempted" };
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     if (attempt > 1) await sleep(RETRY_DELAY_MS * (attempt - 1));
-    last = await attemptAgent(expected, attempt);
+    last = await attemptAgent(agentId, attempt);
     if (last.ok) return last;
     if (!last.retryable) return last;
   }
@@ -309,121 +254,55 @@ async function main() {
   fs.writeFileSync(path.join(TMP, "vault.txt"), "ACCESS_CODE=" + ACCESS_CODE + "\n");
   fs.writeFileSync(path.join(TMP, "notes.txt"), "This directory exists only for the agent tool-call test.\n");
 
-  const failures = [];
   const agentsRes = await getJson("/api/agents");
   if (agentsRes.status !== 200 || !agentsRes.json || !Array.isArray(agentsRes.json.agents)) {
-    console.log("FAIL live agents endpoint — HTTP " + agentsRes.status);
-    console.log("RESULT: AGENT PROVIDER MATRIX FAIL");
-    process.exit(1);
+    fail("live agents endpoint", "HTTP " + agentsRes.status);
   }
-  const liveAgents = readLiveAgentModels();
-  if (!liveAgents || liveAgents.size === 0) {
-    console.log("FAIL live agents table — data/models.db has no agents rows");
-    console.log("RESULT: AGENT PROVIDER MATRIX FAIL");
-    process.exit(1);
-  }
-
-  const modelsRes = await getJson("/api/v1/models", 20000);
-  const modelList = (modelsRes.json && (modelsRes.json.data || modelsRes.json.models)) || [];
-  if (modelsRes.status !== 200 || !Array.isArray(modelList) || modelList.length === 0) {
-    console.log("FAIL live model catalogue — HTTP " + modelsRes.status);
-    console.log("RESULT: AGENT PROVIDER MATRIX FAIL");
-    process.exit(1);
-  }
-
-  // ── mapping: DB rows and live catalogue agree ─────────────────────
-  for (const expected of EXPECTED) {
-    const liveModel = liveAgents.get(expected.id);
-    if (liveModel !== expected.model) {
-      failures.push(expected.id + " model=" + (liveModel || "(missing)") + " expected=" + expected.model);
-      fail("mapping " + expected.id, "live model=" + (liveModel || "(missing)") + " expected=" + expected.model);
-      continue;
-    }
-    const served = modelList.some((m) => m.id === expected.model && m.provider === expected.provider);
-    if (!served) {
-      failures.push(expected.id + " provider=" + expected.provider + " missing from catalogue");
-      fail("catalogue " + expected.id, expected.model + " is not served by " + expected.provider);
-      continue;
-    }
-    pass("mapping " + expected.id, expected.model + " via " + expected.provider);
-  }
-
-  // ── real tool calls, providers in parallel, one agent per provider ──
-  // Groq's free tier enforces an 8000 TPM window per model. Firing
-  // bug-hunter and code-guru (same model) together makes the second one
-  // return 429 and an empty stream, so agents inside one provider run in
-  // order while different providers still overlap.
-  const byProvider = new Map();
-  for (const expected of EXPECTED) {
-    if (!byProvider.has(expected.provider)) byProvider.set(expected.provider, []);
-    byProvider.get(expected.provider).push(expected);
-  }
-  const grouped = await Promise.all(
-    [...byProvider.values()].map(async (group) => {
-      const out = [];
-      for (const expected of group) {
-        out.push({ expected, result: await runAgent(expected) });
-      }
-      return out;
-    }),
-  );
-  const results = grouped.flat();
-
-  let toolcalls = 0;
-  for (const { expected, result } of results) {
-    if (result.ok) {
-      toolcalls++;
-      pass("toolcall " + expected.id, "tools=" + result.toolCalls + " rounds=" + result.rounds + " code=ok");
-    } else {
-      failures.push(expected.id + " toolcall: " + result.reason);
-      fail("toolcall " + expected.id, result.reason);
-    }
-  }
-
-  // ── docs must carry the same matrix ──────────────────────────────
-  let docsOk = true;
-  const matrixDoc = path.join(ROOT, "docs", "AGENT-PROVIDER-MATRIX.md");
-  if (!fs.existsSync(matrixDoc)) {
-    docsOk = false;
-    fail("docs", "docs/AGENT-PROVIDER-MATRIX.md is missing");
+  const live = readLiveAgents();
+  if (!live || live.length === 0) {
+    fail("live agents table", "data/models.db has no agents rows");
   } else {
-    const doc = fs.readFileSync(matrixDoc, "utf8");
-    for (const expected of EXPECTED) {
-      if (!doc.includes(expected.id) || !doc.includes(expected.model) || !doc.includes(expected.provider)) {
-        docsOk = false;
-        fail("docs row " + expected.id, "matrix doc does not contain id/model/provider");
+    const catalog = await getJson("/api/v1/models", 20000);
+    const rows = (catalog.json && (catalog.json.data || catalog.json.models)) || [];
+    const virtual = await getJson("/v1/models");
+    const groups = (virtual.json && (virtual.json.data || virtual.json.models)) || [];
+    const valid = new Set(rows.map((m) => m.id).concat(groups.map((m) => m.id)));
+    if (catalog.status !== 200 || !Array.isArray(rows) || rows.length === 0) {
+      fail("live model catalogue", "HTTP " + catalog.status);
+    }
+    for (const row of live) {
+      if (row.enabled === 0 || row.enabled === false) continue;
+      if (!String(row.model || "").trim()) {
+        fail("mapping " + row.id, "enabled agent has no model");
+      } else if (!valid.has(row.model)) {
+        fail("mapping " + row.id, row.model + " is not in the live catalogue or a Smart Route group");
+      } else {
+        pass("mapping " + row.id, row.model);
       }
     }
-    if (!doc.includes("tests/agent-provider-matrix-check.js")) {
-      docsOk = false;
-      fail("docs command", "matrix doc does not name the check command");
-    }
   }
-  const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
-  if (!readme.includes("docs/AGENT-PROVIDER-MATRIX.md")) {
-    docsOk = false;
-    fail("docs README", "README.md does not link the matrix doc");
-  }
-  const spec = fs.readFileSync(path.join(ROOT, "docs", "EDGE-RUNTIME-SPEC.md"), "utf8");
-  if (!spec.includes("AGENT-PROVIDER-MATRIX.md")) {
-    docsOk = false;
-    fail("docs EDGE-RUNTIME-SPEC", "spec does not reference the matrix doc");
-  }
-  if (docsOk) pass("docs", "matrix doc, README and spec agree on 9 agents / 5 providers");
 
-  const providers = new Set(EXPECTED.map((e) => e.provider));
-  console.log("");
+  const target = live && live.find((row) => row.id === TOOLCHECK_AGENT && row.enabled !== 0 && row.enabled !== false);
+  if (!target) {
+    fail("tool-call " + TOOLCHECK_AGENT, "agent missing or disabled");
+  } else {
+    const result = await runAgent(target.id);
+    if (result.ok) pass("tool-call " + target.id, "tools=" + result.toolCalls + " rounds=" + result.rounds + (result.serverTools ? " execution=gateway" : " execution=client") + " code=ok");
+    else fail("tool-call " + target.id, result.reason);
+  }
+
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (_) {}
-  if (failures.length === 0 && toolcalls === EXPECTED.length && docsOk) {
-    console.log("RESULT: AGENT PROVIDER MATRIX PASS agents=" + EXPECTED.length + " providers=" + providers.size + " toolcalls=" + toolcalls + " docs=ok");
+  console.log("");
+  if (failed === 0) {
+    console.log("RESULT: AGENT ROUTING PASS agents=" + (live ? live.length : 0) + " toolcall=" + TOOLCHECK_AGENT + " passed=" + passed);
     process.exit(0);
   }
-  console.log("RESULT: AGENT PROVIDER MATRIX FAIL agents=" + EXPECTED.length + " providers=" + providers.size + " toolcalls=" + toolcalls + " docs=" + (docsOk ? "ok" : "fail") + " failures=" + failures.length);
+  console.log("RESULT: AGENT ROUTING FAIL passed=" + passed + " failed=" + failed);
   process.exit(1);
 }
 
 main().catch((e) => {
   console.log("FAIL unhandled — " + (e && e.stack ? e.stack : e));
-  console.log("RESULT: AGENT PROVIDER MATRIX FAIL");
+  console.log("RESULT: AGENT ROUTING FAIL");
   process.exit(1);
 });

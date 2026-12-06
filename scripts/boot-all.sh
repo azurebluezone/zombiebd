@@ -37,7 +37,6 @@ fi
 
 PORT="${PORT:-5050}"
 BRIDGE_PORT="${BRIDGE_PORT:-11435}"
-OLLAMA_URL="${BRIDGE_OLLAMA_URL:-http://localhost:11434}"
 NODE_BIN="${NODE_BIN:-node}"
 
 say() { printf '%s\n' "$*"; }
@@ -56,26 +55,6 @@ wait_http() {
     sleep 1
     i=$((i + 1))
   done
-  return 1
-}
-
-ensure_ollama() {
-  if http_ok "$OLLAMA_URL/api/tags"; then
-    ok "ollama $OLLAMA_URL"
-    return 0
-  fi
-  if ! command -v ollama >/dev/null 2>&1; then
-    fail "ollama binary not found"
-    return 1
-  fi
-  say "starting ollama serve ..."
-  nohup ollama serve >> logs/ollama.log 2>&1 &
-  echo $! > logs/ollama.pid
-  if wait_http "$OLLAMA_URL/api/tags" 30; then
-    ok "ollama started"
-    return 0
-  fi
-  fail "ollama did not become ready — logs/ollama.log"
   return 1
 }
 
@@ -201,9 +180,8 @@ fi
 
 say "=== zombiebd boot-all ==="
 say "root=$ROOT node=$("$NODE_BIN" -v 2>/dev/null || echo missing)"
-say "api=:$PORT bridge=:$BRIDGE_PORT ollama=$OLLAMA_URL"
+say "api=:$PORT bridge=:$BRIDGE_PORT"
 
-ensure_ollama || exit 1
 ensure_bridge || exit 1
 ensure_gateway || exit 1
 

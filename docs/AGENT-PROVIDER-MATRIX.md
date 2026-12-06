@@ -1,134 +1,98 @@
-# Agent → provider matrix
+# Agent routing matrix
 
-Every agent is bound to a concrete model from a live provider. The binding is
-stored twice: `agent/*.js` carries the curated default, and the SQLite
-`agents` table carries the runtime value. The DB row wins when it names a real
-model; the file default is used when the row is empty.
+Agents are configuration data: a persona, a role, and a model id. They are
+not provider-specific code paths. The same agent can point at a concrete
+catalog model or at a Smart Route group such as `auto:2`; changing that
+mapping must not require a source edit or a restart-only special case.
 
-The matrix deliberately spreads nine agents across five provider families so a
-single provider outage, key expiry or stopped local server cannot take the
-whole team down.
+## Sources of truth
 
-## Mapping (2026-11-08)
+| Layer | File / store | Rule |
+|---|---|---|
+| Seed default | `agent/<id>.js` | Used for a new database and for missing rows. Must name a model that exists in the live catalogue, or a real Smart Route group (`auto` / `auto:<n>`). |
+| Runtime value | SQLite `agents.model` | The admin-selected value. It is not overwritten by the seed once non-empty. |
+| In-memory | `AGENTS` | Reloaded after `POST /api/admin/agents`; direct DB edits require a restart. |
+| Route groups | `model_groups` | The group id (`auto:<n>`) is a real model id and can be mapped like any other model. |
 
-| Agent | Role | Model | Provider | Why this pairing |
-|---|---|---|---|---|
-| `security-hero` | security | `qwen3-1.7b-abliterated` | `llama-uds` | Local llama.cpp CPU; security review stays on-box and the model emits native tool calls. |
-| `perf-wizard` | performance | `qwen3:0.6b` | `ollama` | Local Ollama; smallest live model for fast benchmark/profiling loops. |
-| `doc-king` | documentation | `gpt-oss:20b` | `ollama_cloud` | Cloud writing quality without spending the large-model budget. |
-| `qa-tyrant` | quality | `openai/gpt-oss-20b` | `groq` | Fast verification turns on Groq's OpenAI-compatible endpoint. |
-| `team-heart` | general | `gpt-oss:20b` | `ollama_cloud` | Fast general chat without spending the Gemini free-tier quota. |
-| `customer-experience-specialist` | customer-experience | `gemini-2.5-flash` | `gemini` | Flash model whose tool path still answers on the free tier; 3.6/3.7/3.8 Flash returned 503 high-demand during the gate. |
-| `ecommerce-operations-analyst` | ecommerce-operations | `gpt-oss:120b` | `ollama_cloud` | Larger cloud model for catalogue and operations analysis. |
-| `bug-hunter` | debugging | `openai/gpt-oss-120b` | `groq` | Large model for debugging probes with fast streaming tool calls. |
-| `code-guru` | architecture | `gpt-oss:120b` | `ollama_cloud` | Large cloud model for architecture and code review; keeps the gate off Groq's 8000 TPM free-tier pool, which cannot carry two 120b agents per run. |
+A model name is not a provider identity. Several providers can advertise the
+same name; the gateway resolves the configured provider list and walks it in
+priority order with fallback. When a name is ambiguous and only one provider
+is healthy, prefer the unambiguous model id in the agent row instead of
+relying on provider ordering.
 
-Provider coverage:
+## Current mappings
 
-| Provider | Transport | Models used | Agents |
-|---|---|---|---|
-| `llama-uds` | llama.cpp OpenAI over UDS/TCP | `qwen3-1.7b-abliterated` | `security-hero` |
-| `ollama` | Ollama OpenAI `/v1` | `qwen3:0.6b` | `perf-wizard` |
-| `ollama_cloud` | Ollama native `/api/chat` at ollama.com | `gpt-oss:20b`, `gpt-oss:120b` | `doc-king`, `team-heart`, `ecommerce-operations-analyst`, `code-guru` |
-| `groq` | OpenAI-compatible HTTPS | `openai/gpt-oss-20b`, `openai/gpt-oss-120b` | `qa-tyrant`, `bug-hunter` |
-| `gemini` | Gemini generateContent | `gemini-2.5-flash` | `customer-experience-specialist` |
+These are the seeded defaults in this tree. The live DB may differ because an
+operator changed a row through the panel; the routing check validates the DB,
+not this table.
 
-Gemini's free tier allows 20 requests/day per model. The 3.6/3.7/3.8 Flash
-tool path returned HTTP 503 high-demand during the gate, so the Gemini agent
-uses `gemini-2.5-flash`, whose tool calls still answer. The other two agents
-that once shared the Gemini quota stay on Ollama Cloud and Groq; one Gemini
-agent keeps the family covered without making the gate depend on a saturated
-model.
+| Agent | Role | Model |
+|---|---|---|
+| `bug-hunter` | debugging | `auto` |
+| `code-guru` | architecture | `auto` |
+| `customer-experience-specialist` | customer experience | `auto` |
+| `doc-king` | documentation | `auto` |
+| `ecommerce-operations-analyst` | ecommerce operations | `auto` |
+| `perf-wizard` | performance | `auto` |
+| `qa-tyrant` | quality | `auto` |
+| `security-hero` | security | `auto` |
+| `team-heart` | general | `auto` |
 
-## How the binding is applied
+`auto` resolves the current default Smart Route group, so the same seed works
+after a group is renamed or replaced. `auto:<n>` pins one exact group id; use
+it only when that pin is intentional. Both are real model ids in
+`/api/v1/models?include=virtual`.
 
-- Edit `agent/<id>.js` and add `model: "<catalog name>"` for the durable
-  default.
-- Update the live row through the admin API; the server refreshes `AGENTS`
-  immediately:
+The table is intentionally not a provider-diversity plan. An agent maps to
+the model that is suitable and available; forcing one agent per provider
+turns a quota or an offline server into a product failure.
+
+## Changing a mapping
+
+Use the admin route so the in-memory registry refreshes immediately:
 
 ```bash
-curl -s -X POST http://localhost:5050/api/admin/agents \
+curl -s -X POST http://127.0.0.1:5050/api/admin/agents \
   -H "X-Admin-Token: $ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"id":"security-hero","model":"qwen3-1.7b-abliterated"}'
+  -H "Cookie: $ZC_PANEL_COOKIE" \
+  -H "Content-Type: application/json" \
+  -d '{"id":"code-guru","model":"auto:2"}'
 ```
 
-- A model name must exist in the live catalogue. If it does not, the agent
-  falls back to `AGENT_MODEL` or the first usable live model and logs
-  `AGENT_MODEL_FALLBACK`. That fallback is visible in `swap_notice`, not
-  silent.
-- Direct SQLite edits are read at boot; restart the gateway after changing the
-  DB by hand.
+`$ZC_PANEL_COOKIE` is the live HttpOnly cookie minted by
+`GET /admin/zombie`; a bare token is rejected by `/api/admin/*`. The route
+preserves every omitted field, so only `id` and the field being changed are
+required for an update.
 
-## Local CPU budget and thinking
-
-`OLLAMA_BASE` points at `http://localhost:11434/v1` and
-`OLLAMA_DIALECT=openai`. Ollama's OpenAI-compatible `/v1/chat/completions`
-endpoint emits native `tool_calls` directly; the native `/api/chat` path needs
-a separate `think` flag and is not used here. The cloud provider keeps the
-native dialect because `gpt-oss` does not need the flag.
-
-qwen3 models think by default. On a CPU box that hidden reasoning consumes the
-whole generation budget, so the model never reaches the tool call. The OpenAI
-endpoint ignores `think`, but honours `reasoning_effort`; the provider config
-therefore sends it as an extra body field:
-
-```dotenv
-OLLAMA_MAX_PROMPT_CHARS=1800
-OLLAMA_MAX_TOKENS=160
-OLLAMA_EXTRA_BODY={"reasoning_effort":"none"}
-```
-
-The llama.cpp server (`llama-uds`) has the same problem with its Jinja
-template. DB provider rows have no budget columns, so the same knobs are
-read from `PROVIDER_<ID>_*`:
-
-```dotenv
-PROVIDER_LLAMA_UDS_MAX_PROMPT_CHARS=1800
-PROVIDER_LLAMA_UDS_MAX_TOKENS=160
-PROVIDER_LLAMA_UDS_EXTRA_BODY={"chat_template_kwargs":{"enable_thinking":false}}
-```
-
-Measured effect on this box (4-core i3, both local agents in parallel):
-security-hero 180s → 40s for the tool round, perf-wizard 170s → 32s. The full
-9-agent test now finishes in ~45s.
-
-Key mapping stays one-way: `ollama` reads only `OLLAMA_API_KEY`, while
-`ollama_cloud` owns `OLLAMA_CLOUD_API_KEY`. The cloud key is never sent to the
-local server.
-
-## Acceptance test
+## Verification
 
 ```bash
 node tests/agent-provider-matrix-check.js
-# RESULT: AGENT PROVIDER MATRIX PASS agents=9 providers=5 toolcalls=9 docs=ok
+node tests/live-integration-check.js
 ```
 
-The test is not a mock:
+The first check reads the live `agents` table, requires each enabled row to
+name a model present in `/api/v1/models` or a real Smart Route group, then
+runs one real streaming tool call through `code-guru`; either the client or
+the gateway may execute the call, and the answer must contain a nonce that
+only the tool result can reveal. The second check proves the full request/response and agent
+paths, including mapping an agent to `auto:2` and restoring the row.
 
-1. It reads the live `agents` rows from `data/models.db` (the public
-   `GET /api/agents` masks model names) and the `GET /api/v1/models`
-   catalogue.
-2. It creates a throw-away directory under `/tmp/opencode/` with
-   `vault.txt` containing `ACCESS_CODE=ZOMBIE-7421`.
-3. It streams a real `/v1/chat/completions` request per agent with
-   `list_directory` and `read_file` tools.
-4. It executes the emitted tool calls client-side against that directory,
-   replays the tool results, and requires the final answer to contain the
-   access code.
-5. It sends a unique `session_id` per request. The gateway reuses one session
-   per anonymous client and replays that session's memory, so without this
-   isolation an earlier run's answer can steer the next one.
-6. It fails on a provider swap, a malformed tool call, an answer that never
-   read the vault, or a mapping drift.
-7. Providers run in parallel; agents inside one provider run in order. Groq's
-   free tier allows 8000 TPM per model, so two 120b agents firing together
-   would 429 into an empty stream. Serialising per provider keeps the gate
-   about tool calls, not quota races.
-8. A transient empty stream is retried up to 3 times with a growing delay and
-   a fresh session id. The retry re-asks the model; it never fabricates a
-   tool call or an access code.
+## Tool replay
 
-The result line is the release gate. A `FAIL` line means the matrix is not
-shippable even if some individual agents answered.
+Gemini 3.x attaches an opaque `thoughtSignature` to a model function call.
+OpenAI clients do not have a field for it, so `provider/gemini.js` remembers
+the signature by tool-call id for the next turn. The cache is bounded and
+expires after ten minutes; it is routing state, not a credential. If the
+signature is missing the upstream rejects the follow-up with HTTP 400, which
+is a real adapter failure, not a reason to special-case an agent.
+
+## What not to do
+
+- Do not branch on an agent id in routing code. Agent ids are data.
+- Do not branch on a provider name to grant privileges, quotas or a fake identity.
+- Do not hardcode a model in a test as the expected provider; validate the
+  model id, the live catalogue, and the actual response instead.
+- Do not add a fallback that reports success for a model that never answered.
+- Do not put a hidden or zero-width marker in source, tests, or `.env`;
+  `node tests/encoding-sanity-check.js` rejects those codepoints.

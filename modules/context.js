@@ -24,10 +24,19 @@ const {
   workspaceFingerprint,
 } = require("./workspace");
 
+function envPositiveInt(name, fallback) {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
+}
+
+// One place owns the model-context budget. The full SSOT/syllabus stay on
+// disk; these are hard character caps, overridable per deployment. maxTokens
+// is a rough 4-chars-per-token guard for small local models (0 = off).
 const DEFAULT_BUDGET = Object.freeze({
-  ssotChars: 900,
-  syllabusChars: 1200,
-  totalChars: 2400,
+  ssotChars: envPositiveInt("ZC_SSOT_MAX_CHARS", 900),
+  syllabusChars: envPositiveInt("ZC_SYLLABUS_MAX_CHARS", 1200),
+  totalChars: envPositiveInt("ZC_CONTEXT_MAX_CHARS", 2400),
+  maxTokens: envPositiveInt("ZC_CONTEXT_MAX_TOKENS", 0),
 });
 
 // Directories that never carry project context.
@@ -162,11 +171,20 @@ function sliceContext(spec) {
     text = text.slice(0, Math.max(0, budget.totalChars - suffix.length)) + suffix;
     truncated = true;
   }
+  if (budget.maxTokens > 0) {
+    const maxByTokens = budget.maxTokens * 4;
+    if (text.length > maxByTokens) {
+      const suffix = "\n...[token cut]";
+      text = text.slice(0, Math.max(0, maxByTokens - suffix.length)) + suffix;
+      truncated = true;
+    }
+  }
 
   return {
     dir,
     text,
     chars: text.length,
+    estimatedTokens: Math.ceil(text.length / 4),
     fingerprint: fingerprint.combined,
     fingerprint_detail: fingerprint,
     sections: {

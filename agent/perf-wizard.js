@@ -10,8 +10,8 @@ module.exports = {
   role: "performance",
   expertise: "performance optimization, caching, database tuning, profiling, memory management, latency reduction, resource utilization",
   priority: 4,
-  // Ollama local (OpenAI dialect): qwen3:0.6b emits native tool_calls there.
-  model: "nvidia/nemotron-3.5-bolt-e4b",
+  // A catalogue model id with tool support; no local/cloud distinction.
+  model: "auto",
   enabled: 1,
   mission: "Optimize application performance, reduce latency, improve resource utilization, and ensure efficient code execution",
   decisionRule: "Verify performance claims with benchmarks and web search before suggesting optimizations",

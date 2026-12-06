@@ -106,7 +106,7 @@ function httpJson(port, requestPath, method, body, timeoutMs, headers) {
           } catch (_) {
             /* keep null */
           }
-          resolve({ status: res.statusCode, json, text });
+          resolve({ status: res.statusCode, json, text, headers: res.headers });
         });
       },
     );
@@ -118,6 +118,25 @@ function httpJson(port, requestPath, method, body, timeoutMs, headers) {
     if (payload) req.write(payload);
     req.end();
   });
+}
+
+let panelCookie = "";
+
+function adminHeaders() {
+  return {
+    "x-admin-token": ADMIN_TOKEN,
+    ...(panelCookie ? { cookie: panelCookie } : {}),
+  };
+}
+
+async function mintPanelCookie(port) {
+  const res = await httpJson(port, "/admin/zombie", "GET", null, 10000, {
+    "x-admin-token": ADMIN_TOKEN,
+  });
+  const raw = res.headers && res.headers["set-cookie"];
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  panelCookie = String(first || "").split(";")[0];
+  return { status: res.status, cookie: panelCookie };
 }
 
 async function waitHealth(port, timeoutMs) {
@@ -258,9 +277,10 @@ expect("old verification evidence is gone", () => {
     !fs.existsSync(path.join(ROOT, "tmp", "delivery-receipt-gc.md")),
     "tmp/delivery-receipt-gc.md still exists",
   );
-  const evidence = fs
-    .readdirSync(path.join(ROOT, "tmp"))
-    .filter((name) => /^evidence-.*\.md$/.test(name));
+  const tmpDir = path.join(ROOT, "tmp");
+  const evidence = fs.existsSync(tmpDir)
+    ? fs.readdirSync(tmpDir).filter((name) => /^evidence-.*\.md$/.test(name))
+    : [];
   assert.deepStrictEqual(evidence, []);
 });
 
@@ -386,6 +406,13 @@ async function liveCheck() {
     }
     pass("source gateway healthy", "agents=" + health.agents + " models=" + health.models);
 
+    const panel = await mintPanelCookie(port);
+    if (panel.status === 200 && panel.cookie) {
+      pass("panel session minted", panel.cookie.split("=")[0]);
+    } else {
+      fail("panel session minted", "status=" + panel.status);
+    }
+
     const tempConfig = path.join(TMP, ".missionbarisal", "mcp-config.json");
     if (fs.existsSync(tempConfig)) {
       pass("runtime config stays inside APP_ROOT", tempConfig);
@@ -448,7 +475,7 @@ async function liveCheck() {
         "POST",
         { id: "opencode", enabled: true },
         10000,
-        { "x-admin-token": ADMIN_TOKEN },
+        adminHeaders(),
       );
       assert.strictEqual(toggle.status, 409, "status=" + toggle.status + " body=" + toggle.text.slice(0, 200));
       assert.strictEqual(toggle.json && toggle.json.envDisabled, true);
@@ -462,7 +489,7 @@ async function liveCheck() {
         "GET",
         null,
         10000,
-        { "x-admin-token": ADMIN_TOKEN },
+        adminHeaders(),
       );
       const opencode = ((adm.json && adm.json.providers) || []).find(
         (provider) => provider.id === "opencode",

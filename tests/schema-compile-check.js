@@ -317,8 +317,8 @@ for (const key of [
   expect(".env keeps " + key, Object.prototype.hasOwnProperty.call(fileVars, key));
 }
 expect(
-  ".env still resolves AGENT_MODEL",
-  loaded.values.AGENT_MODEL === "gemini-lite",
+  ".env leaves AGENT_MODEL empty for live/DB routing",
+  !loaded.values.AGENT_MODEL,
   "got " + JSON.stringify(loaded.values.AGENT_MODEL),
 );
 
