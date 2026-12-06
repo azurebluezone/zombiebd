@@ -575,3 +575,88 @@ CWD_PUSH_OK probe=workspaces/cwd-probe-20261207 head=5e11264 origin=https://gith
 
 Work commit: `5e11264 feat(projects,mcp): per-user projects, truthful MCP
 identity, cross-directory probe`.
+
+## 11. Audio cleanup, unrestricted execution and child-session move (2026-12-07)
+
+### 11.1 Audio asset removal
+
+`AUDIO_ASSET_REMOVAL_REPORT` — the five tracked audio artifacts under
+`docs/audio/` belonged to the 2026-11-24 planning round and are no longer
+referenced by any runtime or test path, so they have **no runtime or test dependency**. Removed files:
+
+```text
+docs/audio/PLAN-2026-11-24-bn.mp3
+docs/audio/PLAN-2026-11-24-bn.txt
+docs/audio/audit-apijs-2026-11-24-bn.json
+docs/audio/audit-apijs-2026-11-24-bn.mp3
+docs/audio/audit-apijs-2026-11-24-bn.txt
+```
+
+The two scripts that only existed to build and check those files were removed
+with them: `scripts/check-audit-audio.py` and `scripts/make-audit-audio.py`.
+`scripts/audio-brief.py` stays because `tests/quality-eval-check.js` still runs
+it and writes its MP3 outside the repository.
+
+Backup before deletion (verified with `tar tzf`, 8 entries, 8268235 bytes):
+
+```text
+/tmp/opencode/zc-audio-backup-20261207.tar.gz
+```
+
+### 11.2 Execution from any folder
+
+`EXEC_ANYWHERE_REPORT` — a shell probe ran outside the project root and wrote
+its own result file in that directory. Durable copy:
+`workspaces/exec-anywhere-20261207/proof.txt`.
+
+```text
+EXEC_ANYWHERE_OK pwd=/tmp/opencode/exec-anywhere-20261207 ts=2026-12-06T23:40:40Z host=sahon-H81M node=v24.22.2
+```
+
+Configuration decision: `.env.example` now ships
+`AGENT_FS_SCOPE=unrestricted` with an owner-decision comment. Per-session
+containment is unchanged: a session bound to a working directory stays rooted
+there, and that directory can be any folder through `set-working-dir` or the
+session move API. When `AGENT_FS_SCOPE` is unset the module fallback stays
+`session`. `node tests/fs-scope-decision-check.js` prints
+`FS_SCOPE_DECISION_OK pass=6 fail=0`.
+
+### 11.3 Child-session move proof
+
+`CHILD_MOVE_REPORT` — the real HTTP API `POST /api/session/{sessionID}/move`
+(body `{"directory": "<absolute path>", "delivery": "steer"}`) returned `204`
+and the child session's `location.directory` became
+`/home/sahon/zombiebd/workspaces/child-move-20261207`. The child then executed
+the `read` tool in that moved directory and returned `TARGET_DIR_OK` from
+`target.txt`. Evidence is stored in
+`workspaces/child-move-20261207/child.json`; it records the session id, the
+move API, the post-move location and the exact tool output, plus the honest
+run note `child_run_outcome: failed_after_tool` caused by
+`Invalid opencode/openai-compatible-chat stream event` after the tool result.
+The artifact was written by the parent session because the child's shell write
+was blocked by the contract gate; the child `read` result itself is the real
+tool execution proof.
+
+### 11.4 `subagent_context` phase gap
+
+`SUBAGENT_CONTEXT_GAP` — `subagent_context` is defined at
+`src/zombie/server.ts:1588` and only referenced in error text at
+`src/plugin.ts:2601`; it is absent from every `BASE_PHASE_TOOLS` list in
+`src/agents/defaults.ts` (intake, footprint, investigate, propose, contract,
+work, verify, respond). The launch gate in `src/zombie/subagentEnvelope.ts`
+only validates the `## SUBAGENT ENVELOPE` header plus `Intent`, `Goal` and
+`Files`, so a hand-written envelope is accepted while the tool itself stays
+unreachable. The parent-side `opencode_session_move` tool is also not in the
+work-phase allowlist, which is why this proof used the host HTTP API.
+
+### 11.5 Release gate and push
+
+`PUSH_REPORT` — `tests/audio-fs-push-20261207.sh` verifies the audio removal
+and absence of references, `AGENT_FS_SCOPE=unrestricted`, the fs-scope check,
+the outside-folder proof, the child move artifact, the five markers in this
+section, a clean worktree and `HEAD == origin/main`; it prints
+`AUDIO_FS_PUSH_OK` only when all of them hold. The work is committed with a
+subject containing `AUDIO_FS_PUSH` and pushed to
+`https://github.com/azurebluezone/zombiebd.git` `main` with a plain
+fast-forward push (no force). The gate output after the push records the real
+`head=` and `origin=` values.

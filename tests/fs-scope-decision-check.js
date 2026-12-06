@@ -61,9 +61,9 @@ check("api.js uses the module and no longer defaults to unrestricted", () => {
   assert.ok(!/AGENT_FS_SCOPE\s*\|\|\s*"unrestricted"/.test(api), "old unrestricted default remains");
 });
 
-check(".env.example documents session as the default", () => {
+check(".env.example opts into unrestricted execution", () => {
   const env = read(".env.example");
-  assert.ok(/^AGENT_FS_SCOPE=session$/m.test(env), "example still defaults unrestricted");
+  assert.ok(/^AGENT_FS_SCOPE=unrestricted$/m.test(env), "example does not opt into unrestricted");
   assert.ok(/^MISSION_ALLOW_PRIVILEGED=false$/m.test(env), "mission opt-in missing from example");
 });
 
