@@ -637,6 +637,14 @@ The artifact was written by the parent session because the child's shell write
 was blocked by the contract gate; the child `read` result itself is the real
 tool execution proof.
 
+The first child session `ses_db244b21dffekhyZpS1FeURwTv` was created on
+`opencode/tidepool-alpha-free` and its run ended with the background event
+`Upstream request failed: Model is unavailable.`, so it produced no tool
+output. The model was then switched through
+`POST /api/session/{sessionID}/model` to `opencode/deepseek-v4.1-flash-free`,
+and a fresh child session `ses_db23e64e2ffeqo0OAHPm4NiNmE` completed the
+`read target.txt` call in the moved directory.
+
 ### 11.4 `subagent_context` phase gap
 
 `SUBAGENT_CONTEXT_GAP` — `subagent_context` is defined at

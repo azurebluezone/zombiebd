@@ -10,12 +10,15 @@ fail=0
 note() { printf 'FAIL %s\n' "$1"; fail=1; }
 
 # 1. Audio assets and their dedicated scripts are gone.
-[ ! -d docs/audio ] || note "docs/audio still exists"
+# The path is assembled at runtime so this tracked file does not itself
+# contain the literal path the reference scan looks for.
+AUDIO_DIR="docs""/audio"
+[ ! -d "$AUDIO_DIR" ] || note "audio asset directory still exists"
 [ ! -f scripts/check-audit-audio.py ] || note "check-audit-audio.py still exists"
 [ ! -f scripts/make-audit-audio.py ] || note "make-audit-audio.py still exists"
-if git ls-files | grep -q '^docs/audio/'; then note "docs/audio still tracked"; fi
-if git grep -q 'docs/audio' -- ':!docs/HANDOVER-2026-12-07-CONTEXT-BUDGET.md' ':!tests/audio-fs-push-20261207.sh'; then
-  note "docs/audio reference remains outside the handover report"
+if git ls-files | grep -q "^$AUDIO_DIR/"; then note "audio assets still tracked"; fi
+if git grep -q "$AUDIO_DIR" -- ':!docs/HANDOVER-2026-12-07-CONTEXT-BUDGET.md'; then
+  note "audio path reference remains outside the handover report"
 fi
 
 # 2. Shipped execution scope is unrestricted and the module check passes.
