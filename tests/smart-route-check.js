@@ -803,20 +803,19 @@ async function liveCheck() {
         "rate ledger entries=" + JSON.stringify(active && active.models),
       );
       console.log("SMART_ROUTE_RATE_LEDGER_OK");
-      assert.ok(
-        Array.isArray(nonStream.json.error.tried_providers),
-        "tried_providers=" + JSON.stringify(nonStream.json.error.tried_providers),
-      );
       // A model that is already inside its 429 cooldown is skipped, not
-      // hammered again; in that case the honest state is "nothing tried"
-      // plus the rate_limited code.
-      if (nonStream.json.error.tried_providers.length === 0) {
-        assert.strictEqual(
-          nonStream.json.error.code,
-          "rate_limited",
-          "empty tried_providers without rate_limited code",
-        );
-      }
+      // hammered again; the honest state is the rate_limited code with no
+      // per-provider attempt list exposed.
+      assert.strictEqual(
+        nonStream.json.error.code,
+        "rate_limited",
+        "all-rate-limited error code=" + String(nonStream.json.error.code),
+      );
+      assert.deepStrictEqual(
+        Object.keys(nonStream.json.error).sort(),
+        ["code", "message", "model"],
+        "error keys=" + JSON.stringify(Object.keys(nonStream.json.error)),
+      );
 
       const stream = await json(
         "/v1/chat/completions",

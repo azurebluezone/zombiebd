@@ -12188,12 +12188,18 @@ function handleMCP(req, res) {
       // Bind the workspace to this transport's session, not to the global
       // fallback. Tool calls and the prompt builder resolve the dir through
       // getEffectiveDir(sessionId), so two projects never share context.
-      if (detectedDir) {
+      // A roots-less initialize (source "cwd") only advertises the checkout
+      // fallback; it declares no workspace, so the session stays unbound.
+      // That is what lets AGENT_FS_SCOPE=unrestricted run an absolute cwd on
+      // any OS path while a client that declared roots stays contained.
+      const declaredWorkspace = boot.source !== "cwd";
+      if (detectedDir && declaredWorkspace) {
         sessionDirs.set(sessionId, detectedDir);
         watchWorkspaceForContext(detectedDir);
         log("INFO", "SESSION_DIR_BOUND", {
           session: sessionId.slice(0, 24),
           dir: detectedDir,
+          declared: true,
         });
       }
       const actor = requestActor(req);
@@ -16922,7 +16928,6 @@ const handleHttpRequest = async (req, res) => {
               error: {
                 message: getRateLimitStatus(DETECTED_DOMAIN).message,
                 model,
-                tried_providers: [],
                 code: "rate_limited",
               },
             });
@@ -17004,7 +17009,6 @@ const handleHttpRequest = async (req, res) => {
             error: {
               message: failure,
               model,
-              tried_providers: attempts.map((a) => a.providerId),
             },
           });
           // telemetry: proxy total failure (which provider died trying)

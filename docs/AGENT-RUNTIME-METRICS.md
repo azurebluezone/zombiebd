@@ -1,0 +1,115 @@
+# Agent runtime: context budget, metrics, any-path execution, local TLS
+
+Contract: `gc-mxcpl6jm`
+Gate: `node tests/agent-runtime-tls-metrics-check.js`
+Marker: `AGENT_RUNTIME_TLS_METRICS_OK`
+
+## 1. Why a provider failure stops execution, and what the marker is for
+
+An LLM call decides which tool to run. If every provider that serves the model
+fails, no decision exists, so the agent loop cannot choose a tool. That is not a
+marker bug: it is the model layer.
+
+The marker path (`[[TOOL:exec]]...[[/TOOL]]`, `executeR2tRequest`,
+`basicR2tExecutor` in `api.js`) is the **provider-free executor**: it parses an
+explicit tool block from the request and runs it without any provider. It is
+opt-in (`R2T_ENABLED=false`) because it executes OS commands taken from request
+text. So the marker is the fallback for "no provider", not a replacement for
+one. Removing markers would remove the only provider-free execution path.
+
+Provider failure is explicit, never a silent success:
+
+- unknown model -> HTTP 400 `model_not_found` (`api.js` proxy model guard)
+- every provider exhausted -> HTTP 502 with the last provider failure message
+  (`api.js` "No provider that serves this model succeeded"); the error carries
+  no per-provider attempt list
+
+A local model runtime would let the LLM itself keep working with no remote
+provider. On this host no `ollama`, `llama-server` or `llama-cli` binary is
+installed, so that path is `NOT_TESTED` (R7), not claimed.
+
+## 2. Context budget (live number)
+
+`promptBudgetFor(model)` = provider `contextWindow` - `maxTokens` reserve,
+minimum 512 (`api.js`). The live log for the agent run:
+
+```
+PROMPT_BUDGET {"model":"nvidia/nemotron-3.5-lightning-30b-a3b",
+  "tokens":7101,"budget":7168,"messages":8,"tools":46}
+```
+
+So that model gets 7,168 prompt tokens; the observed prompt used 7,101. The
+number is per model: a provider with a larger `contextWindow` gets a larger
+budget. Verify with `--only=budget`.
+
+## 3. End-to-end metrics (server log + tool execution)
+
+| What | Where |
+| --- | --- |
+| per-call prompt tokens / budget / message count / tool count | `logs/YYYY-MM-DD.log` tag `PROMPT_BUDGET`, `PROMPT_TRIMMED` |
+| agent start / completion + elapsed | tag `SINGLE_AGENT_START`, `SINGLE_AGENT_COMPLETE` (non-stream), `SINGLE_AGENT_STREAM_COMPLETE` |
+| request usage (tokens/provider/model/elapsed) | `request_log` table, columns `prompt_tokens`, `completion_tokens`, `total_tokens`, `provider`, `model`, `elapsed_ms` |
+| tool execution proof | the response `result.content[].text` plus the file on disk |
+
+`--only=agent` runs a real `agent_single` in a fresh temp path and requires all
+three of: the read secret echoed, `pwd` equal to that path, and
+`agent-probe.txt` containing `agent-ok`. It then reads the completion row and
+the budget row written during that run.
+
+## 4. Execution from any OS path
+
+`AGENT_FS_SCOPE` decides the policy (`lib/fs-scope.js`):
+
+- `session` (default): session workspace + `ALLOWED_DIRS`
+- `restricted`: session workspace + `ALLOWED_DIRS` + `$HOME`
+- `unrestricted`: explicit operator opt-in, no boundary
+
+A client that declares `roots` / `X-MCP-Client-Dir` is bound to that folder and
+stays contained. A roots-less initialize declares no workspace, so it is not
+bound to the checkout; with `AGENT_FS_SCOPE=unrestricted` such a call may run an
+absolute `cwd` and absolute file paths anywhere the OS user can reach.
+
+Live proof (`--only=path`): a bound session ran `pwd` in its own temp folder,
+and an unbound call ran `pwd`, `write_file` and `read_file` in a second temp
+folder outside the checkout.
+
+## 5. Local TLS with Caddy
+
+The edge is Caddy (`modules/edge-proxy.js`, `deploy/templates/Caddyfile.template`).
+`tls internal` issues a certificate from Caddy's local CA, so loopback HTTPS
+works offline. `--only=tls` starts Caddy on a free loopback port with:
+
+```
+https://127.0.0.1:<port> {
+  tls internal
+  reverse_proxy 127.0.0.1:5050
+}
+```
+
+It then runs `openssl s_client -CAfile <caddy local root> -verify_return_error`
+and requires `Verification: OK`, `Protocol version: TLSv1.3`, and HTTP 200 from
+`/health` over HTTPS. Production apply stays opt-in (`EDGE_APPLY=0`); the gate
+does not change the system trust store or bind port 443.
+
+## 6. Commands
+
+```bash
+node tests/agent-runtime-tls-metrics-check.js
+node tests/agent-runtime-tls-metrics-check.js --only=path
+node tests/agent-runtime-tls-metrics-check.js --only=budget
+node tests/agent-runtime-tls-metrics-check.js --only=agent
+node tests/agent-runtime-tls-metrics-check.js --only=provider
+node tests/agent-runtime-tls-metrics-check.js --only=tls
+node tests/agent-runtime-tls-metrics-check.js --only=marker
+node tests/agent-runtime-tls-metrics-check.js --only=limits
+```
+
+## 7. Limits (honest)
+
+- No local model runtime is installed (`ollama`/`llama-server`/`llama-cli` all
+  absent), so provider-free LLM execution is `NOT_TESTED`.
+- The live 502 exhausted-provider branch is source-verified; the live request in
+  the gate uses an unknown model (400 `model_not_found`) because no configured
+  provider is intentionally down.
+- TLS is proven with a temporary Caddy instance on a loopback high port, not by
+  applying the edge to port 443.
