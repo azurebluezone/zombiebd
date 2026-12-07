@@ -28,19 +28,38 @@ A local model runtime would let the LLM itself keep working with no remote
 provider. On this host no `ollama`, `llama-server` or `llama-cli` binary is
 installed, so that path is `NOT_TESTED` (R7), not claimed.
 
-## 2. Context budget (live number)
+## 2. Session-layer context budget (one ceiling for every model)
 
-`promptBudgetFor(model)` = provider `contextWindow` - `maxTokens` reserve,
-minimum 512 (`api.js`). The live log for the agent run:
+The boundary lives in this gateway, not in a provider tier. `promptBudgetFor(model)`
+(`api.js`) computes one ceiling:
+
+- provider window known: `max(512, contextWindow - maxTokens reserve)`
+- provider window unknown: the session ceiling
+- effective: `min(provider budget, ceiling)`; `PROMPT_MAX_TOKENS` overrides the
+  ceiling, otherwise `SESSION_PROMPT_CEILING = 7168`
+
+A model with no declared window, including the sandbase `:free` model, gets
+7,168 instead of "unlimited". Routing never reads the `free` catalog label, so
+there is no free tier and no separate provider. The provider window can only
+tighten the ceiling; it is never the place a request is blocked.
+
+Live proof (`PROMPT_BUDGET` in `logs/YYYY-MM-DD.log`):
 
 ```
-PROMPT_BUDGET {"model":"nvidia/nemotron-3.5-lightning-30b-a3b",
-  "tokens":7101,"budget":7168,"messages":8,"tools":46}
+model=nvidia/nemotron-3.5-lightning-30b-a3b tokens=7079 budget=7168
+model=deepseek/deepseek-v4.1-flash:free     tokens=7161 budget=7168
 ```
 
-So that model gets 7,168 prompt tokens; the observed prompt used 7,101. The
-number is per model: a provider with a larger `contextWindow` gets a larger
-budget. Verify with `--only=budget`.
+`--only=budget` reads the last budget row. `ZC_AGENT_ID=code-guru --only=agent`
+runs the free model through the same agent path and tool loop.
+
+### Every enabled model
+
+`node tests/model-fleet-check.js` reads `data/models.db` and sends one tiny
+tool-bearing chat turn per chat model. Current result: `PROBED=16`, 10 chat
+models answered (8 returned a real tool call), 6 audio/guard models were
+reported `NON_CHAT` by capability, 0 failures. `MODEL_FLEET_OK` prints only when
+every chat model answers.
 
 ## 3. End-to-end metrics (server log + tool execution)
 
@@ -102,6 +121,8 @@ node tests/agent-runtime-tls-metrics-check.js --only=provider
 node tests/agent-runtime-tls-metrics-check.js --only=tls
 node tests/agent-runtime-tls-metrics-check.js --only=marker
 node tests/agent-runtime-tls-metrics-check.js --only=limits
+ZC_AGENT_ID=code-guru node tests/agent-runtime-tls-metrics-check.js --only=agent
+node tests/model-fleet-check.js
 ```
 
 ## 7. Limits (honest)
@@ -111,5 +132,8 @@ node tests/agent-runtime-tls-metrics-check.js --only=limits
 - The live 502 exhausted-provider branch is source-verified; the live request in
   the gate uses an unknown model (400 `model_not_found`) because no configured
   provider is intentionally down.
+- sandbase does not advertise a context window for `deepseek/deepseek-v4.1-flash:free`,
+  so its provider-side window is `UNVERIFIED`; the session ceiling (7,168) still
+  bounds every prompt we send to it.
 - TLS is proven with a temporary Caddy instance on a loopback high port, not by
   applying the edge to port 443.

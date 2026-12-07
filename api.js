@@ -5448,6 +5448,12 @@ function mcpGate(req, toolName, trusted) {
 const MAX_TOOL_RESULT_CHARS = parseInt(process.env.MAX_TOOL_RESULT_CHARS || "3000", 10);
 const MAX_HISTORY_CHARS = parseInt(process.env.MAX_HISTORY_CHARS || DEFAULTS.MAX_HISTORY_CHARS, 10);
 const PROMPT_MAX_TOKENS = parseInt(process.env.PROMPT_MAX_TOKENS || "0", 10);
+// One session-layer ceiling for every model. It is a ceiling, not a
+// provider-specific grant: a provider window can only tighten it, and a
+// provider that declares no window still gets this bound instead of 0 (off).
+// 7168 is the smallest verified live prompt budget (8192 - 1024 reserve), so
+// no model can receive a prompt larger than the one proven in production.
+const SESSION_PROMPT_CEILING = 7168;
 
 function promptBudgetFor(model) {
   let cfg = {};
@@ -5455,10 +5461,16 @@ function promptBudgetFor(model) {
     const resolved = resolveProvider(model, true);
     cfg = (resolved && resolved.config) || {};
   } catch (_) {}
+  const configuredCeiling =
+    Number.isFinite(PROMPT_MAX_TOKENS) && PROMPT_MAX_TOKENS > 0
+      ? PROMPT_MAX_TOKENS
+      : SESSION_PROMPT_CEILING;
   const contextWindow = Number(cfg.contextWindow) || 0;
   const reserve = Number(cfg.maxTokens) || 1024;
-  if (contextWindow > 0) return Math.max(512, contextWindow - reserve);
-  return Number.isFinite(PROMPT_MAX_TOKENS) && PROMPT_MAX_TOKENS > 0 ? PROMPT_MAX_TOKENS : 0;
+  const providerBudget =
+    contextWindow > 0 ? Math.max(512, contextWindow - reserve) : 0;
+  if (providerBudget > 0) return Math.min(providerBudget, configuredCeiling);
+  return configuredCeiling;
 }
 
 function invisibleCharCount(text) {

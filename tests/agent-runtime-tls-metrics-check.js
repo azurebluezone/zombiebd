@@ -363,7 +363,9 @@ async function runAgent() {
     "Then call the terminal tool with command: pwd and keep the printed path. " +
     "Then call the write_file tool with path agent-probe.txt and content agent-ok. " +
     "When all three tools have returned, reply with the file content, the printed path, and DONE.";
-  const agents = ["bug-hunter", "code-guru", "qa-tyrant"];
+  const agents = process.env.ZC_AGENT_ID
+    ? [process.env.ZC_AGENT_ID]
+    : ["bug-hunter", "code-guru", "qa-tyrant"];
   const startMs = Date.now() - 1000;
   let lastText = "";
   for (const agentId of agents) {
