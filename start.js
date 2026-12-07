@@ -1164,6 +1164,55 @@ function httpGetJson(port, pathName, timeoutMs) {
   });
 }
 
+function bridgeSocketPath() {
+  const raw = String(process.env.BRIDGE_SOCKET || DEFAULTS.BRIDGE_SOCKET).trim();
+  if (!raw) return "";
+  return path.isAbsolute(raw)
+    ? raw
+    : path.resolve(process.env.APP_ROOT || __dirname, raw);
+}
+
+function bridgeUsesTcp() {
+  return process.env.BRIDGE_TCP === "1";
+}
+
+// The bridge is UDS-first; this is the same socket the gateway provider uses.
+function httpGetJsonUds(socketPath, pathName, timeoutMs) {
+  return new Promise((resolve) => {
+    const req = http.get(
+      { socketPath, path: pathName, timeout: timeoutMs || 1500 },
+      (res) => {
+        let buf = "";
+        res.on("data", (d) => (buf += d));
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
+            resolve({ ok: false, status: res.statusCode, body: buf });
+            return;
+          }
+          try {
+            resolve({ ok: true, status: res.statusCode, json: JSON.parse(buf), body: buf });
+          } catch (_) {
+            resolve({ ok: false, status: res.statusCode, body: buf });
+          }
+        });
+      },
+    );
+    req.on("error", (e) => resolve({ ok: false, error: e.message }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, error: "timeout" });
+    });
+  });
+}
+
+function bridgeHealth(timeoutMs) {
+  const socketPath = bridgeSocketPath();
+  if (!bridgeUsesTcp() && socketPath) {
+    return httpGetJsonUds(socketPath, "/health", timeoutMs);
+  }
+  return httpGetJson(bridgePort(), "/health", timeoutMs);
+}
+
 function waitFor(check, timeoutMs, intervalMs) {
   return new Promise((resolve) => {
     const deadline = Date.now() + timeoutMs;
@@ -1200,33 +1249,37 @@ function stopBridge() {
 
 async function startBridge() {
   const port = bridgePort();
-  const existing = await httpGetJson(port, "/health", 1200);
+  const socketPath = bridgeSocketPath();
+  const transport = bridgeUsesTcp()
+    ? "tcp:" + loopbackHost() + ":" + port
+    : "uds:" + socketPath;
+  const existing = await bridgeHealth(1200);
   if (existing.ok) {
     const model = existing.json && existing.json.model ? existing.json.model : "";
     const upstreamReady = !!(existing.json && existing.json.upstream && existing.json.upstream.ready);
     console.log(
-      "[BRIDGE] already running on :" + port +
+      "[BRIDGE] already running on " + transport +
       (upstreamReady ? " model=" + model : " (no local upstream yet)") + " — skip spawn",
     );
-    return { started: false, port, model, healthy: true, upstreamReady };
+    return { started: false, port, socketPath, model, healthy: true, upstreamReady };
   }
-  if (await tcpOpen(port, loopbackHost(), 500)) {
+  if (bridgeUsesTcp() && (await tcpOpen(port, loopbackHost(), 500))) {
     console.warn(
       "[BRIDGE] port " + port + " is occupied by a process that is not the bridge — skip spawn",
     );
-    return { started: false, port, healthy: false, error: "port_occupied" };
+    return { started: false, port, socketPath, healthy: false, error: "port_occupied" };
   }
 
   const script = path.join(DIST_DIR, "local-llm-bridge.js");
   if (!fs.existsSync(script)) {
     console.warn("[BRIDGE] script missing: " + script);
-    return { started: false, port, healthy: false, error: "script_missing" };
+    return { started: false, port, socketPath, healthy: false, error: "script_missing" };
   }
 
-  console.log("[BRIDGE] starting " + script + " on " + loopbackHost() + ":" + port + " ...");
+  console.log("[BRIDGE] starting " + script + " on " + transport + " ...");
   bridgeChild = spawn(process.execPath, [script], {
     cwd: DIST_DIR,
-    env: process.env,
+    env: Object.assign({}, process.env, { BRIDGE_SOCKET: socketPath }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   const prefix = (chunk) => {
@@ -1248,26 +1301,26 @@ async function startBridge() {
   // without Ollama/llama.cpp must still boot; the bridge discovers a server
   // started later and reports upstream.ready=false until then.
   const listening = await waitFor(async () => {
-    const r = await httpGetJson(port, "/health", 900);
+    const r = await bridgeHealth(900);
     return r.ok === true;
   }, 6000, 250);
 
   if (!listening) {
-    console.warn("[BRIDGE] did not answer on :" + port + " — check logs/bridge output");
-    return { started: true, port, healthy: false };
+    console.warn("[BRIDGE] did not answer on " + transport + " — check logs/bridge output");
+    return { started: true, port, socketPath, healthy: false };
   }
-  const health = await httpGetJson(port, "/health", 1500);
+  const health = await bridgeHealth(1500);
   const model = health.json && health.json.model ? health.json.model : "";
   const upstreamReady = !!(health.json && health.json.upstream && health.json.upstream.ready);
   if (upstreamReady) {
-    console.log("[BRIDGE] listening on :" + port + " model=" + model);
+    console.log("[BRIDGE] listening on " + transport + " model=" + model);
   } else {
     console.log(
-      "[BRIDGE] listening on :" + port +
+      "[BRIDGE] listening on " + transport +
       " — no local model server found; bridge stays idle and keeps probing",
     );
   }
-  return { started: true, port, model, healthy: true, upstreamReady };
+  return { started: true, port, socketPath, model, healthy: true, upstreamReady };
 }
 
 process.on("exit", stopBridge);
@@ -1317,6 +1370,98 @@ function storeModels() {
   } catch (err) {
     console.warn("[STORE] Warning — could not save snapshot:", err.message);
   }
+}
+
+// ─── Universal adapter HTTP service ─────────────────────────
+// The adapter is spawned as a stdio child of api.js for its sandbox tools, but
+// a stdio child cannot be registered as an HTTP MCP server in an editor. Boot
+// the same adapter as a standalone HTTP+HTTPS service too, so any client can
+// add http://127.0.0.1:5400/mcp (ADAPTER_HTTP_PORT) without extra steps.
+function adapterEntry() {
+  return path.join(DIST_DIR, "universal-adapter", "index.js");
+}
+
+function adapterPidsOnPort(port) {
+  try {
+    const out = execSync('ss -tlnp 2>/dev/null | grep ":' + port + ' "', {
+      encoding: "utf8",
+    });
+    return [...String(out).matchAll(/pid=(\d+)/g)].map((m) => parseInt(m[1], 10));
+  } catch (_) {
+    return [];
+  }
+}
+
+function isAdapterPid(pid) {
+  try {
+    const cmd = fs
+      .readFileSync("/proc/" + pid + "/cmdline", "utf8")
+      .replace(/\0/g, " ");
+    return (
+      cmd.includes("universal-adapter") &&
+      cmd.includes("index.js") &&
+      !cmd.includes("--stdio")
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function stopStaleAdapter(port) {
+  const stale = adapterPidsOnPort(port).filter(isAdapterPid);
+  for (const pid of stale) {
+    try {
+      process.kill(pid, "SIGTERM");
+      console.log("[ADAPTER] stopping stale pid=" + pid);
+    } catch (_) {
+      /* already gone */
+    }
+  }
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && adapterPidsOnPort(port).length > 0) {
+    try {
+      execSync("sleep 0.2");
+    } catch (_) {
+      break;
+    }
+  }
+  for (const pid of adapterPidsOnPort(port).filter(isAdapterPid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+      console.log("[ADAPTER] force-stopped pid=" + pid);
+    } catch (_) {
+      /* already gone */
+    }
+  }
+}
+
+function startAdapterService() {
+  if ((process.env.ADAPTER_HTTP || "1") === "0") {
+    console.log("[ADAPTER] disabled by ADAPTER_HTTP=0");
+    return;
+  }
+  const port = Number(process.env.ADAPTER_HTTP_PORT || DEFAULTS.ADAPTER_HTTP_PORT);
+  const entry = adapterEntry();
+  if (!fs.existsSync(entry)) {
+    console.warn("[ADAPTER] entry missing: " + entry);
+    return;
+  }
+  stopStaleAdapter(port);
+  const logDir = resolveRuntimePaths(process.env).logDir;
+  fs.mkdirSync(logDir, { recursive: true });
+  const out = fs.openSync(path.join(logDir, "adapter-http.log"), "a");
+  const child = spawn(process.execPath, [entry], {
+    cwd: DIST_DIR,
+    detached: true,
+    stdio: ["ignore", out, out],
+    env: Object.assign({}, process.env, {
+      ZC_SKIP_BUILD: "1",
+      ADAPTER_HTTP_PORT: String(port),
+    }),
+  });
+  child.unref();
+  fs.closeSync(out);
+  console.log("[ADAPTER] http://127.0.0.1:" + port + "/mcp pid=" + child.pid);
 }
 
 async function startAll() {
@@ -1459,6 +1604,16 @@ async function startAll() {
     }
   }
   
+  // 6c. Universal adapter HTTP service — any editor can add this URL.
+  // The adapter retries the gateway sync on its own, so booting it before the
+  // gateway is safe; it answers its local tools immediately and pulls the
+  // remote catalog once :PORT is healthy.
+  try {
+    startAdapterService();
+  } catch (err) {
+    console.warn("[ADAPTER] startup warning:", err.message);
+  }
+
   // 7. Boot the server
   console.log("[START ALL] Booting Mission Barisal v" + VERSION + " ...");
   

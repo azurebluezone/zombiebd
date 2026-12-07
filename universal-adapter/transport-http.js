@@ -166,13 +166,13 @@ async function handle(req, res) {
     res.writeHead(200, sseHeaders());
     // handleRpc may return a Promise (remote tools are forwarded upstream),
     // so every transport awaits it — awaiting a plain value is a no-op.
-    for (const reply of [].concat(await handleRpc(parsed)).filter(Boolean)) {
+    for (const reply of [].concat(await handleRpc(parsed, { headers: req.headers, transport: "http" })).filter(Boolean)) {
       res.write(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
     }
     return res.end();
   }
 
-  const out = await handleRpc(parsed);
+  const out = await handleRpc(parsed, { headers: req.headers, transport: "http" });
   if (out === null) {
     // Notification — no body, just acknowledge.
     res.writeHead(202, corsHeaders());

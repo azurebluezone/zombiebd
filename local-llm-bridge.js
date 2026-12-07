@@ -108,21 +108,31 @@ function findLlamaServer() {
 // the machine is the operator's business, not a background discovery target.
 const { buildCandidates, parseUpstreamList } = require("./lib/bridge-upstreams");
 
+// One resolver for the socket path: a relative BRIDGE_SOCKET lives under the
+// same APP_ROOT the gateway and start.js use. No socket path is invented.
+function resolveBridgeSocket() {
+  const raw = String(process.env.BRIDGE_SOCKET || DEFAULTS.BRIDGE_SOCKET).trim();
+  if (!raw) return "";
+  if (path.isAbsolute(raw)) return raw;
+  const root = path.resolve(process.env.APP_ROOT || __dirname);
+  return path.resolve(root, raw);
+}
+
 const CFG = {
   // "auto" is the default: every reachable OpenAI-compatible local server is
   // used. "llama" additionally spawns a bundled llama-server when one exists.
   backend: (process.env.BRIDGE_BACKEND || "auto").toLowerCase(),
   llamaBin: findLlamaServer(),
   gguf: detectGguf(),
-  preferredModel: String(
-    process.env.BRIDGE_UPSTREAM_MODEL || process.env.BRIDGE_MODEL || "",
-  ).trim(),
-  alias: String(process.env.BRIDGE_MODEL || "local-model").trim() || "local-model",
+  // No fallback model: Smart Route owns model choice. The bridge serves the
+  // exact model the caller asks for, or reports it as unavailable.
   // One owner for the defaults: lib/env.js DEFAULTS. The old literals were
   // inverted — the public bridge surface defaulted to 11437 while the
   // bundled llama-server tried to bind 11434, the port Ollama owns.
   port: parseInt(process.env.BRIDGE_PORT || DEFAULTS.BRIDGE_PORT, 10),
-  socket: process.env.BRIDGE_SOCKET || "",
+  // UDS is the default transport; TCP is opt-in only (BRIDGE_TCP=1).
+  socket: resolveBridgeSocket(),
+  tcp: process.env.BRIDGE_TCP === "1",
   internalPort: parseInt(
     process.env.BRIDGE_INTERNAL_PORT || DEFAULTS.BRIDGE_INTERNAL_PORT,
     10,
@@ -164,10 +174,10 @@ const SELF_PORTS = new Set(
 // old build shipped a fake "ollama-local" entry when nothing was installed,
 // so every client saw a model that could never answer.
 const MODEL_STATE = {
-  configured: CFG.preferredModel,
+  configured: "",
   installed: [],
-  selected: CFG.preferredModel,
-  source: "configured",
+  selected: "",
+  source: "discovered",
   error: "",
 };
 
@@ -244,8 +254,9 @@ async function discoverUpstreams() {
           models.push(id);
         }
       }
-      const selected =
-        [CFG.preferredModel, CFG.alias].find((m) => m && byModel.has(m)) || models[0] || "";
+      // Informational only: /health reports the first discovered model.
+      // resolveTarget never substitutes it for a requested model.
+      const selected = models[0] || "";
 
       DISCOVERY.upstreams = live;
       DISCOVERY.models = models;
@@ -259,14 +270,8 @@ async function discoverUpstreams() {
       MODEL_STATE.installed = models;
       MODEL_STATE.selected = selected;
       MODEL_STATE.error = DISCOVERY.error;
-      MODEL_STATE.source = !selected
-        ? "none-installed"
-        : selected === CFG.preferredModel
-          ? "configured"
-          : selected === CFG.alias
-            ? "configured-alias"
-            : "autoselect";
-      MODEL_STATE.configured = CFG.preferredModel;
+      MODEL_STATE.source = selected ? "discovered" : "none-installed";
+      MODEL_STATE.configured = "";
 
       // Log only when the set of upstreams/models changes; a 15s refresh
       // must not flood the log while the machine is idle.
@@ -308,20 +313,21 @@ async function refreshModelState() {
 
 function resolveTarget(requested) {
   const want = typeof requested === "string" ? requested.trim() : "";
-  if (want && DISCOVERY.byModel.has(want)) {
-    return { upstream: DISCOVERY.byModel.get(want), model: want, aliased: false };
+  if (want) {
+    if (DISCOVERY.byModel.has(want)) {
+      return { upstream: DISCOVERY.byModel.get(want), model: want, missing: false };
+    }
+    // No fallback model. An unknown name is reported, never swapped for a
+    // different model: Smart Route already chose the model before this hop.
+    return { upstream: null, model: want, missing: true };
   }
-  // Agent fallbacks such as "llama-local" are aliases, not real tags. Map any
-  // unknown name to a discovered model instead of forwarding a 404 upstream.
+  // The caller asked for no model at all; a discovered default is safe here
+  // because no model choice was overridden.
   const fallback = DISCOVERY.defaultModel;
   if (fallback && DISCOVERY.byModel.has(fallback)) {
-    return {
-      upstream: DISCOVERY.byModel.get(fallback),
-      model: fallback,
-      aliased: want !== fallback,
-    };
+    return { upstream: DISCOVERY.byModel.get(fallback), model: fallback, missing: false };
   }
-  return { upstream: null, model: want || fallback, aliased: false };
+  return { upstream: null, model: "", missing: false };
 }
 
 function resolveRequestModel(requested) {
@@ -336,7 +342,18 @@ async function ensureUpstream(requested) {
   return target;
 }
 
-function noUpstreamResult(requested) {
+function noUpstreamResult(requested, missingModel) {
+  if (missingModel) {
+    return {
+      ok: false,
+      status: 404,
+      message:
+        "requested model is not served by any bridge upstream: " +
+        requested +
+        "; Smart Route must pick a model this bridge actually exposes",
+      type: "model_not_found",
+    };
+  }
   const message =
     DISCOVERY.error ||
     "no local LLM upstream found; start Ollama, llama.cpp, LM Studio or vLLM, or set BRIDGE_UPSTREAMS";
@@ -662,7 +679,6 @@ function spawnLlamaServer() {
     "-t", String(CFG.threads),
     "--host", "localhost",
     "--port", String(CFG.internalPort),
-    "--alias", CFG.alias,
     "--jinja",
     "--no-webui",
   ];
@@ -793,7 +809,7 @@ function normalizeUpstream(parsed) {
 async function chatNonStream(body, transport) {
   const t0 = Date.now();
   const target = await ensureUpstream(body.model);
-  if (!target.upstream) return noUpstreamResult(body.model);
+  if (!target.upstream) return noUpstreamResult(body.model, target.missing);
   const wantModel = target.model;
   const hadTools = Array.isArray(body.tools) && body.tools.length > 0;
   const payload0 = buildPayload(body, false, wantModel);
@@ -888,7 +904,7 @@ async function chatStream(body, req, res, transport) {
   const t0 = Date.now();
   const target = await ensureUpstream(body.model);
   if (!target.upstream) {
-    const missing = noUpstreamResult(body.model);
+    const missing = noUpstreamResult(body.model, target.missing);
     openaiError(req, res, missing.status, missing.message, missing.type);
     return;
   }
@@ -1161,7 +1177,8 @@ process.on("uncaughtException", (err) => {
 async function main() {
   log("INFO", "STARTING local-llm-bridge", {
     backend: CFG.backend,
-    preferred_model: CFG.preferredModel || "(auto)",
+    model_source: "smart-route",
+    tcp: CFG.tcp,
     port: CFG.port,
     socket: CFG.socket,
   });
@@ -1170,13 +1187,8 @@ async function main() {
   // discovery find it when it is actually ready — never block the listener.
   if (CFG.backend === "llama") spawnLlamaServer();
 
-  const tcpServer = http.createServer(handler);
-  tcpServer.listen(CFG.port, process.env.BRIDGE_HOST || "127.0.0.1", () => {
-    log("INFO", "TCP_SERVER_LISTENING", { host: "localhost", port: CFG.port });
-  });
-
-  // UDS is opt-in: the gateway owns the single inbound socket. The bridge
-  // uses TCP unless an operator explicitly sets BRIDGE_SOCKET.
+  // UDS is the default: the gateway reaches the bridge over one socket under
+  // APP_ROOT. TCP is opt-in only (BRIDGE_TCP=1) for legacy probes.
   if (CFG.socket) {
     cleanupSocket();
     const udsServer = http.createServer(handler);
@@ -1188,6 +1200,12 @@ async function main() {
         fs.chmodSync(CFG.socket, CFG.socketMode);
       } catch (_) {}
       log("INFO", "UDS_SERVER_LISTENING", { socket: CFG.socket });
+    });
+  }
+  if (CFG.tcp) {
+    const tcpServer = http.createServer(handler);
+    tcpServer.listen(CFG.port, process.env.BRIDGE_HOST || "127.0.0.1", () => {
+      log("INFO", "TCP_SERVER_LISTENING", { host: "localhost", port: CFG.port });
     });
   }
 

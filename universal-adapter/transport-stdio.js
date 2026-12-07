@@ -46,7 +46,7 @@ function start() {
 
     let out;
     try {
-      out = await handleRpc(parsed);
+      out = await handleRpc(parsed, { headers: {}, transport: "stdio" });
     } catch (e) {
       zclog.fail("transport", "STDIO_HANDLER_ERROR", { error: e.message || String(e) });
       return write({

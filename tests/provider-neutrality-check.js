@@ -87,6 +87,46 @@ const bridgeWiring = includesAny(api, [
 ]);
 check("api.js has no bridge-only cap wiring", bridgeWiring.length === 0, bridgeWiring.join(","));
 
+// The stream chunk writer is the hot path every provider shares. OpenCode is
+// one provider, not a special case: no provider id may appear in this block.
+const chunkStart = api.indexOf("const onProxyChunk");
+const chunkEnd = api.indexOf(": null;", chunkStart);
+const chunkBlock =
+  chunkStart >= 0 && chunkEnd > chunkStart ? api.slice(chunkStart, chunkEnd) : "";
+const chunkSpecial = includesAny(chunkBlock, [
+  '"opencode"',
+  '"gemini"',
+  '"ollama"',
+  '"bridge"',
+  "providerId ===",
+]);
+check(
+  "onProxyChunk has no provider-specific branch",
+  chunkBlock.length > 0 && chunkSpecial.length === 0,
+  chunkBlock.length ? chunkSpecial.join(",") : "block not found",
+);
+
+// The bridge owns one hop, not a model choice. It must never swap a requested
+// model for a discovered default; Smart Route already made that decision.
+const bridge = read("local-llm-bridge.js");
+const bridgeFallback = includesAny(bridge, [
+  "[CFG.preferredModel, CFG.alias]",
+  "aliased: want !== fallback",
+  "configured-alias",
+  "CFG.preferredModel",
+  "CFG.alias",
+]);
+check(
+  "local-llm-bridge.js has no fallback-model substitution",
+  bridgeFallback.length === 0,
+  bridgeFallback.join(","),
+);
+check(
+  "local-llm-bridge.js is UDS-first with TCP opt-in",
+  bridge.includes('process.env.BRIDGE_TCP === "1"') && bridge.includes("BRIDGE_SOCKET"),
+  "",
+);
+
 const ollamaSpecial = includesAny(api, [
   "OLLAMA_MAX_PROMPT_CHARS",
   "OLLAMA_MAX_TOKENS",

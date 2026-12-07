@@ -4538,6 +4538,9 @@ function requestActor(req) {
     client_source: identity.client_source,
     agent: identity.agent,
     user_agent: identity.user_agent,
+    // The adapter that relayed this call (main-sync). Kept separate from the
+    // resolved client so the log can say "JetBrains via main-sync".
+    proxy: mcpIdentity.headerValue((req && req.headers) || {}, "x-mcp-proxy"),
   };
 }
 
@@ -11114,7 +11117,17 @@ async function executeMcpTool(tool, args, ctx) {
         });
       }
       rawDir = expandHome(rawDir);
-      const newDir = path.resolve(mcpWorkingDir || ".", rawDir);
+      // Handover 4.5: a working-directory switch is session-bound. The global
+      // fallback is read-only after boot; only an explicit opt-in keeps the
+      // legacy process-wide switch (multi-workspace servers must not do this).
+      const requestedSessionId = String(
+        args.session_id || args.sessionId || (ctx && ctx.sessionId) || "",
+      ).trim();
+      // Relative paths resolve against the session's bound workspace, not the
+      // process-wide fallback — a client connected to /tmp/project that says
+      // "." must land in /tmp/project.
+      const baseDir = getEffectiveDir(requestedSessionId) || mcpWorkingDir || ".";
+      const newDir = path.resolve(baseDir, rawDir);
       if (!fs.existsSync(newDir)) {
         return {
           content: [
@@ -11128,12 +11141,8 @@ async function executeMcpTool(tool, args, ctx) {
           ],
         };
       }
-      // Handover 4.5: a working-directory switch is session-bound. The global
-      // fallback is read-only after boot; only an explicit opt-in keeps the
-      // legacy process-wide switch (multi-workspace servers must not do this).
-      const requestedSessionId = String(
-        args.session_id || args.sessionId || (ctx && ctx.sessionId) || "",
-      ).trim();
+      // Handover 4.5 repeated below is intentionally removed: the id and base
+      // are resolved once, before the existence check.
       const allowGlobalSwitch = process.env.ZC_ALLOW_GLOBAL_WORKDIR === "true";
       if (!requestedSessionId && !allowGlobalSwitch) {
         log("WARN", "SET_WORKING_DIR_UNBOUND", {
@@ -11216,7 +11225,8 @@ async function executeMcpTool(tool, args, ctx) {
       };
     }
     case "get_working_dir": {
-      const sessionId = args.session_id || args.sessionId || "";
+      const sessionId =
+        args.session_id || args.sessionId || ctxSessionId || "";
       return {
         content: [{ type: "text", text: getEffectiveDir(sessionId) }],
         session_id: sessionId || null,
@@ -11237,9 +11247,15 @@ async function executeMcpTool(tool, args, ctx) {
     case "agent_mission": {
       // Persist the session before the model runs: a random UUID that only
       // lives in this function is not a session the user can see or resume.
+      // The MCP transport already minted a session at initialize; a client
+      // that does not repeat session_id in arguments must still inherit the
+      // workspace that session is bound to.
+      const missionSessionId = String(
+        args.session_id || args.sessionId || ctxSessionId || "",
+      ).trim();
       const session = ensureSessionForDir({
-        sessionId: args.session_id,
-        workingDir: getEffectiveDir(args.session_id),
+        sessionId: missionSessionId,
+        workingDir: getEffectiveDir(missionSessionId),
         clientId: "mcp",
         editor: "mcp",
         source: "mcp",
@@ -11265,9 +11281,15 @@ async function executeMcpTool(tool, args, ctx) {
       };
     }
     case "agent_single": {
+      // Same rule as agent_mission: fall back to the transport session so the
+      // agent's file/shell tools run in the directory the client declared at
+      // initialize instead of the process-wide fallback.
+      const singleSessionId = String(
+        args.session_id || args.sessionId || ctxSessionId || "",
+      ).trim();
       const session = ensureSessionForDir({
-        sessionId: args.session_id,
-        workingDir: getEffectiveDir(args.session_id),
+        sessionId: singleSessionId,
+        workingDir: getEffectiveDir(singleSessionId),
         clientId: "mcp",
         editor: "mcp",
         source: "mcp",
@@ -13716,6 +13738,7 @@ function mcpConnectionRow(req, extra) {
       client_source: actor.client_source,
       agent: actor.agent,
       user_agent: actor.user_agent,
+      proxy: String(headers["x-mcp-proxy"] || "").trim().slice(0, 160),
       protocol_version: String(headers["mcp-protocol-version"] || "").trim(),
       handshake_status: "",
       session_id: headerSession.slice(0, 160),

@@ -668,3 +668,60 @@ subject containing `AUDIO_FS_PUSH` and pushed to
 `https://github.com/azurebluezone/zombiebd.git` `main` with a plain
 fast-forward push (no force). The gate output after the push records the real
 `head=` and `origin=` values.
+
+## 12. Bridge UDS-first and provider neutrality (2026-12-07)
+
+Contract `gc-mxcj2ndg`, gate `node tests/bridge-uds-only-check.js` prints
+`BRIDGE_UDS_ONLY_OK` (8/8 rows).
+
+### 12.1 What changed
+
+- `lib/env.js`: `DEFAULTS.BRIDGE_SOCKET = data/run/bridge.sock` under APP_ROOT.
+- `local-llm-bridge.js`: UDS is the default listener; TCP is opt-in with
+  `BRIDGE_TCP=1`. `BRIDGE_SOCKET` resolves under `APP_ROOT` (same root the
+  gateway uses). The env fallback model is gone: `resolveTarget` serves the
+  requested model or returns `model_not_found`; it never swaps in a discovered
+  default. `CFG.preferredModel` and `CFG.alias` were removed.
+- `api.js`: the `bridge` provider carries `socketPath`, so gateway calls go
+  over UDS; `provider/transport.js` already routes `cfg.socketPath` to the
+  Unix socket.
+- `start.js`: `bridgeSocketPath()`, `httpGetJsonUds()` and `bridgeHealth()`
+  probe the spawned bridge over UDS; TCP probing is used only when
+  `BRIDGE_TCP=1`.
+- `.env.example`: documents `BRIDGE_SOCKET` and `BRIDGE_TCP`; marks
+  `BRIDGE_MODEL` / `BRIDGE_UPSTREAM_MODEL` as legacy and unused.
+- `tests/provider-neutrality-check.js`: asserts the `onProxyChunk` block has no
+  provider-id literal, no bridge fallback-model substitution, and the bridge is
+  UDS-first.
+- `tests/bridge-uds-only-check.js`: new gate (rows R1–R8, R8 is a live UDS
+  `/health` probe against a spawned bridge).
+
+### 12.2 Evidence
+
+- `node tests/bridge-uds-only-check.js` -> `R1_OK`..`R8_OK`,
+  `BRIDGE_UDS_ONLY_OK`.
+- `node tests/provider-neutrality-check.js` -> `checks=17 pass=17 fail=0`,
+  `PROVIDER_NEUTRAL_OK`.
+- `node tests/bridge-discovery-check.js` -> `7 pass / 0 fail`,
+  `BRIDGE_DISCOVERY_OK`.
+- Live: `data/run/bridge.sock` exists (mode 600); `/health` over
+  `--unix-socket` returns `{"bridge":"local-llm-bridge",...}`; TCP `:11435` is
+  closed. The rebuild restarted the gateway as pid 169133 and the bridge as
+  pid 169202.
+- An orphan bridge from the previous process (pid 42175) still held TCP
+  `:11435`; it was stopped, and the socket-only bridge remains.
+
+### 12.3 Honest limits
+
+- The bridge has no configured upstream on this machine right now, so
+  `/health` reports `status=no-upstream` and the gateway catalogue has no
+  bridge model. That is an upstream availability fact, not a transport failure.
+- "Bridge model from the database" is not implemented in the bridge itself.
+  The database/smart-routing layer already chooses the model before the bridge
+  hop; the bridge now serves that exact model. `BRIDGE_MODEL` and
+  `BRIDGE_UPSTREAM_MODEL` are no longer read.
+- `start.js --rebuild` is required after source edits so `dist/` stays newer
+  than source; `provider-env-lock-check.js` rejects a stale dist.
+- `onProxyChunk` was already provider-neutral; this section locks that fact
+  with a gate instead of changing behavior.
+

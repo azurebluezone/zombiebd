@@ -284,7 +284,12 @@ async function runtimeNoScan() {
       BRIDGE_REFRESH_MS: "3000",
       BRIDGE_MODEL: "",
       BRIDGE_UPSTREAM_MODEL: "",
-      BRIDGE_SOCKET: "",
+      // This check probes TCP /health, so opt in and keep UDS on a temp path.
+      BRIDGE_TCP: "1",
+      BRIDGE_SOCKET: path.join(
+        require("os").tmpdir(),
+        "zc-bridge-discovery-" + process.pid + ".sock",
+      ),
     }),
     stdio: ["ignore", "pipe", "pipe"],
   });

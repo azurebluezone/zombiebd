@@ -56,6 +56,30 @@ function getJson(port, target, timeoutMs = 15000) {
   });
 }
 
+function getJsonUds(socketPath, target, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      { socketPath, path: target, method: "GET", headers: { host: "localhost" }, timeout: timeoutMs },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          let body = null;
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            body = null;
+          }
+          resolve({ status: res.statusCode, body });
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", (error) => resolve({ status: 0, body: null, error: String(error.message || error) }));
+    req.end();
+  });
+}
+
 function runSuite(label, script, marker) {
   const started = Date.now();
   const result = spawnSync(process.execPath, [path.join(ROOT, "tests", script)], {
@@ -90,7 +114,19 @@ async function main() {
   console.log(`OK   ollama loaded: ${loaded.join(", ")} (using ${localModel})`);
 
   // 2. Upstream rule: the local gateway is never a bridge upstream.
-  const bridge = await getJson(11435, "/v1/models");
+  // The bridge is UDS-first; fall back to TCP only when BRIDGE_TCP=1.
+  const fs = require("node:fs");
+  const bridgeSocket = path.resolve(
+    process.env.APP_ROOT || ROOT,
+    process.env.BRIDGE_SOCKET || "data/run/bridge.sock",
+  );
+  let bridge = { status: 0, body: null };
+  if (process.env.BRIDGE_TCP !== "1" && fs.existsSync(bridgeSocket)) {
+    bridge = await getJsonUds(bridgeSocket, "/v1/models");
+  }
+  if (bridge.status !== 200) {
+    bridge = await getJson(11435, "/v1/models");
+  }
   if (bridge.status !== 200 || !bridge.body || !Array.isArray(bridge.body.data)) {
     die(`bridge /v1/models unavailable (HTTP ${bridge.status})`);
   }

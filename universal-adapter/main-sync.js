@@ -214,17 +214,33 @@ function rpc(method, params = {}, options = {}) {
     // A JSON-RPC notification has no id and expects no result body (202).
     if (!opts.notification) envelope.id = 1;
     const payload = JSON.stringify(envelope);
+    // Relay a real editor when the adapter has one; otherwise speak as the
+    // adapter itself. X-MCP-Proxy always names the adapter on relayed calls.
+    const identity = opts.identity || null;
+    const workspace = opts.workspace ? String(opts.workspace) : "";
+    const forwardClient =
+      identity && identity.client ? String(identity.client).slice(0, 160) : "";
+    const forwardId =
+      identity && identity.client_id ? String(identity.client_id).slice(0, 160) : "";
+    const forwardUserAgent =
+      (identity && identity.user_agent) ||
+      (forwardClient || CLIENT_NAME + "/" + CLIENT_VERSION + " (main-sync)");
     const headers = {
       "Content-Type": "application/json",
       Accept: "application/json",
       "Content-Length": Buffer.byteLength(payload),
       // Declare the client on every request, not only at initialize: a
       // tools/list on a fresh socket must still resolve to this client.
-      "X-MCP-Client-Name": CLIENT_NAME,
-      "X-Client-Name": CLIENT_NAME,
-      "X-MCP-Client-Id": CLIENT_ID,
-      "X-Agent-Id": CLIENT_ID,
-      "User-Agent": CLIENT_NAME + "/" + CLIENT_VERSION + " (main-sync)",
+      "X-MCP-Client-Name": forwardClient || CLIENT_NAME,
+      "X-Client-Name": forwardClient || CLIENT_NAME,
+      "X-MCP-Client-Id": forwardId || CLIENT_ID,
+      "X-Agent-Id": forwardId || CLIENT_ID,
+      "User-Agent": forwardUserAgent,
+      ...(identity ? { "X-MCP-Proxy": CLIENT_ID } : {}),
+      // The editor's folder travels with every call. initialize binds the
+      // upstream transport session to it; later calls keep the same value so
+      // the gateway's file/shell tools resolve the client's tree.
+      ...(workspace ? { "X-MCP-Client-Dir": workspace } : {}),
       // Gate for api.js privileged tools. Omitted when no token is
       // configured so the request stays identical to the old behaviour —
       // the 401 from upstream then remains the honest failure signal.
@@ -244,6 +260,16 @@ function rpc(method, params = {}, options = {}) {
       },
       (res) => {
         LAST_RESPONSE_HEADERS = res.headers || {};
+        // Per-call capture: several workspace sessions can handshake
+        // concurrently, so the shared LAST_RESPONSE_HEADERS is not enough to
+        // know which Mcp-Session-Id belongs to this initialize.
+        if (opts.onHeaders) {
+          try {
+            opts.onHeaders(res.headers || {});
+          } catch (_) {
+            /* header capture must never break the request */
+          }
+        }
         let data = "";
         res.on("data", (c) => (data += c));
         res.on("end", () => {
@@ -277,38 +303,80 @@ function rpc(method, params = {}, options = {}) {
   });
 }
 
-// One handshake per process. Reset on failure so the next refresh retries.
-const session = {
+// One handshake per workspace. The gateway mints a transport session at
+// initialize and binds the declared folder to it, so two editors connected to
+// the same adapter must not share one upstream session — the second initialize
+// would silently move the first editor's workspace. Calls with no declared
+// folder use `defaultSession` (the adapter's own sync session).
+const defaultSession = {
   id: "",
   protocolVersion: "",
   initialized: false,
   inflight: null,
+  identity: null,
+  workspace: "",
 };
+const sessionPool = new Map();
+
+function sessionKey(identity, workspace) {
+  const who = (identity && identity.client_id) || CLIENT_ID;
+  return who + "|" + String(workspace || "");
+}
+
+function sessionFor(identity, workspace) {
+  const ws = String(workspace || "");
+  if (!ws) return defaultSession;
+  const key = sessionKey(identity, ws);
+  let entry = sessionPool.get(key);
+  if (!entry) {
+    entry = {
+      id: "",
+      protocolVersion: "",
+      initialized: false,
+      inflight: null,
+      identity: identity || null,
+      workspace: ws,
+    };
+    sessionPool.set(key, entry);
+  }
+  return entry;
+}
 
 /**
- * Complete the MCP handshake once: initialize -> capture Mcp-Session-Id and
- * negotiated protocol -> notifications/initialized. Every later request
- * carries the session id. Failure leaves the session unset so the circuit
- * breaker's next probe retries the full handshake.
+ * Complete the MCP handshake once per workspace: initialize -> capture
+ * Mcp-Session-Id and negotiated protocol -> notifications/initialized. Every
+ * later request carries that session id. Failure leaves the entry unset so the
+ * circuit breaker's next probe retries the full handshake.
  */
-function initializeSession() {
+function initializeSession(identity, workspace) {
+  const session = sessionFor(identity, workspace);
   if (session.initialized) return Promise.resolve(session);
   if (session.inflight) return session.inflight;
-  const p = rpc(
-    "initialize",
-    {
-      protocolVersion: CLIENT_PROTOCOL,
-      capabilities: {},
-      clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
-    },
-    { captureHeaders: true },
-  )
+  const params = {
+    protocolVersion: CLIENT_PROTOCOL,
+    capabilities: {},
+    clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
+  };
+  // roots is the MCP-standard way to declare the editor's folder. The gateway
+  // also honours the X-MCP-Client-Dir header, which the identity headers above
+  // add for every request; sending both keeps roots-only clients working.
+  if (session.workspace) {
+    params.roots = [
+      { uri: "file://" + session.workspace, name: path.basename(session.workspace) },
+    ];
+  }
+  const captured = {};
+  const p = rpc("initialize", params, {
+    captureHeaders: true,
+    identity,
+    workspace: session.workspace,
+    onHeaders: (headers) => Object.assign(captured, headers || {}),
+  })
     .then((result) => {
-      const headers = LAST_RESPONSE_HEADERS || {};
-      session.id = String(headers["mcp-session-id"] || "").trim();
+      session.id = String(captured["mcp-session-id"] || "").trim();
       session.protocolVersion = String(
         (result && result.protocolVersion) ||
-          headers["mcp-protocol-version"] ||
+          captured["mcp-protocol-version"] ||
           CLIENT_PROTOCOL,
       ).trim();
       // Required before any other request. Fire-and-forget notification: no
@@ -316,7 +384,12 @@ function initializeSession() {
       return rpc(
         "notifications/initialized",
         {},
-        { notification: true, session: session.id },
+        {
+          notification: true,
+          session: session.id,
+          identity,
+          workspace: session.workspace,
+        },
       );
     })
     .then(() => {
@@ -325,6 +398,7 @@ function initializeSession() {
         url: MAIN_URL,
         client: CLIENT_ID,
         protocol: session.protocolVersion,
+        workspace: session.workspace || "",
         session: session.id ? session.id.slice(0, 24) : "",
       });
       return session;
@@ -334,6 +408,7 @@ function initializeSession() {
       session.id = "";
       zclog.warn("main-sync", "HANDSHAKE_FAIL", {
         url: MAIN_URL,
+        workspace: session.workspace || "",
         error: err.message || String(err),
       });
       throw err;
@@ -369,7 +444,7 @@ function refresh(force = false) {
 
   const t0 = Date.now();
   state.inflight = initializeSession()
-    .then(() => rpc("tools/list", {}, { session: session.id }))
+    .then((session) => rpc("tools/list", {}, { session: session.id }))
     .then((result) => {
       const tools = Array.isArray(result && result.tools) ? result.tools : [];
       state.tools = tools;
@@ -438,7 +513,7 @@ function setEnabled(name, enabled) {
   else state.disabled.add(name);
 }
 
-function call(name, args) {
+function call(name, args, identity, workspace) {
   state.calls++;
   // Circuit open → fail fast with a structured error instead of waiting
   // CALL_TIMEOUT_MS against an endpoint we already know is dead.
@@ -453,9 +528,13 @@ function call(name, args) {
     return Promise.reject(open);
   }
   const t0 = Date.now();
-  return initializeSession()
-    .then(() =>
-      rpc("tools/call", { name, arguments: args || {} }, { session: session.id }),
+  return initializeSession(identity, workspace)
+    .then((session) =>
+      rpc(
+        "tools/call",
+        { name, arguments: args || {} },
+        { session: session.id, identity, workspace: session.workspace },
+      ),
     )
     .then(
     (result) => {
@@ -492,11 +571,12 @@ function status() {
     error: state.error,
     circuit: circuit.stats(),
     handshake: {
-      status: session.initialized ? "initialized" : "pending",
-      session_id: session.id,
-      protocol: session.protocolVersion,
+      status: defaultSession.initialized ? "initialized" : "pending",
+      session_id: defaultSession.id,
+      protocol: defaultSession.protocolVersion,
       client: CLIENT_ID,
       client_name: CLIENT_NAME,
+      workspace_sessions: sessionPool.size,
     },
   };
 }

@@ -21,8 +21,91 @@ const { execSync } = require("child_process");
 const mainSync = require("./main-sync");
 const personas = require("./personas");
 const zclog = require("../lib/zc-log");
+const mcpIdentity = require("../lib/mcp-identity");
 
 // ─── State ───────────────────────────────────────────────────────────────────
+
+/**
+ * The editor that connected to THIS adapter, captured at initialize from
+ * params.clientInfo plus the transport headers. It is forwarded upstream so
+ * the gateway can report the real client (JetBrains/OpenCode) instead of the
+ * adapter's own proxy name. Cleared only by a newer initialize.
+ */
+let lastClientInfo = {};
+/** The workspace the connected editor declared (roots / X-MCP-Client-Dir). */
+let lastWorkspace = "";
+
+/** Normalise a client-declared directory: file URI, plain path, or nothing. */
+function dirFromDeclaration(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return "";
+  if (raw.includes("${workspaceFolder}") || raw.includes("${workspaceRoot}")) return "";
+  let decoded = raw;
+  if (raw.startsWith("file://")) {
+    try {
+      decoded = decodeURIComponent(raw.replace(/^file:\/\//, ""));
+    } catch {
+      decoded = raw.slice(7);
+    }
+  }
+  try {
+    return fs.existsSync(decoded) ? path.resolve(decoded) : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Resolve the workspace this request belongs to. MCP clients declare it as
+ * params.roots / workspaceFolders / rootUri; editors that cannot send roots
+ * use the X-MCP-Client-Dir header. Nothing declared means "unknown": the
+ * caller falls back to the last declaration, never to a guessed folder.
+ */
+function resolveWorkspace(msg, ctx) {
+  const params = (msg && msg.params) || {};
+  const candidates = [];
+  const pushRoot = (root) => {
+    if (!root) return;
+    if (typeof root === "string") candidates.push(root);
+    else candidates.push(root.uri || root.path || root.dir || "");
+  };
+  if (Array.isArray(params.roots)) params.roots.forEach(pushRoot);
+  else pushRoot(params.roots);
+  pushRoot(params.rootUri);
+  pushRoot(params.workspaceFolder);
+  if (Array.isArray(params.workspaceFolders)) params.workspaceFolders.forEach(pushRoot);
+  pushRoot(mcpIdentity.headerValue((ctx && ctx.headers) || {}, "x-mcp-client-dir"));
+  for (const candidate of candidates) {
+    const dir = dirFromDeclaration(candidate);
+    if (dir) return dir;
+  }
+  return "";
+}
+
+/** Resolve the editor for one request; unknown stays empty, never guessed. */
+function resolveEditor(msg, ctx) {
+  const context = ctx || {};
+  const info =
+    (msg && msg.method === "initialize" && msg.params && msg.params.clientInfo) ||
+    lastClientInfo ||
+    {};
+  const workspace = resolveWorkspace(msg, ctx) || lastWorkspace;
+  const identity = mcpIdentity.resolveIdentity({
+    clientInfo: info,
+    headers: context.headers || {},
+    workspaces: [workspace || process.cwd()],
+  });
+  const known = identity.id !== "unknown";
+  return {
+    client: known ? identity.label : "",
+    client_id: known ? identity.id : "",
+    client_source: identity.source,
+    agent: known ? identity.id : "",
+    user_agent: mcpIdentity.headerValue(context.headers || {}, "user-agent"),
+    transport: context.transport || "http",
+    workspace,
+  };
+}
 
 /** tool name -> handler */
 const HANDLERS = Object.create(null);
@@ -361,7 +444,7 @@ define({
 
 // ─── JSON-RPC dispatch — the single choke point every transport shares ───────
 
-function handleRpc(msg) {
+function handleRpc(msg, ctx) {
   const reply = (result) => ({ jsonrpc: "2.0", id: msg.id ?? null, result });
   const fail = (code, message, data) => ({
     jsonrpc: "2.0",
@@ -371,7 +454,7 @@ function handleRpc(msg) {
 
   // Batch support: MCP allows an array of requests.
   if (Array.isArray(msg)) {
-    const out = msg.map(handleRpc).filter((r) => r !== null);
+    const out = msg.map((entry) => handleRpc(entry, ctx)).filter((r) => r !== null);
     return out.length ? out : null;
   }
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
@@ -380,7 +463,23 @@ function handleRpc(msg) {
   const p = msg.params || {};
 
   switch (msg.method) {
-    case "initialize":
+    case "initialize": {
+      // The real editor identifies itself here. Log it before replying so an
+      // operator can see "client detected" even when the gateway is offline.
+      const editor = resolveEditor(msg, ctx);
+      const declaredWorkspace = resolveWorkspace(msg, ctx);
+      if (declaredWorkspace) lastWorkspace = declaredWorkspace;
+      lastClientInfo =
+        p.clientInfo && typeof p.clientInfo === "object" ? p.clientInfo : {};
+      zclog.info("registry", "CLIENT_IDENTIFIED", {
+        client: editor.client,
+        client_id: editor.client_id,
+        client_source: editor.client_source,
+        user_agent: editor.user_agent,
+        transport: editor.transport,
+        workspace: editor.workspace,
+        declared: (p.clientInfo && p.clientInfo.name) || "",
+      });
       return reply({
         protocolVersion: p.protocolVersion || "2025-06-18",
         capabilities: { tools: { listChanged: true }, logging: {} },
@@ -389,6 +488,7 @@ function handleRpc(msg) {
           "Universal MCP adapter — HTTP, HTTPS and stdio from one process. " +
           `Allowed filesystem roots: ${ROOTS.join(", ")}`,
       });
+    }
 
     case "notifications/initialized":
     case "initialized":
@@ -468,11 +568,19 @@ function handleRpc(msg) {
           return fail(RPC.METHOD_NOT_FOUND, `unknown tool: ${name}`);
         }
         const t0 = Date.now();
-        return mainSync.call(name, p.arguments || {}).then(
+        // Walk the editor identity the adapter captured, not its own name, so
+        // the gateway row can say client=JetBrains proxy=main-sync. The
+        // workspace travels with the call so the gateway's tool loop resolves
+        // the editor's folder, not the adapter's own cwd.
+        const editor = resolveEditor(msg, ctx);
+        const workspace = resolveWorkspace(msg, ctx) || lastWorkspace;
+        return mainSync.call(name, p.arguments || {}, editor, workspace).then(
           (result) => {
             zclog.info("registry", "TOOL_CALL_OK", {
               tool: name,
               source: "upstream",
+              client: editor.client,
+              client_source: editor.client_source,
               ms: Date.now() - t0,
             });
             return reply(result || {});
