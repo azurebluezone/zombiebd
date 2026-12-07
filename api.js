@@ -17005,10 +17005,11 @@ const handleHttpRequest = async (req, res) => {
         if (!proxyResult || !proxyResult.success) {
           const failure = lastError || "No provider that serves this model succeeded";
           if (stream && sseStarted) {
-            // A bare {error} frame is not a chat.completion.chunk, and strict
-            // OpenAI-compatible clients (opencode) reject it with
-            // "Invalid opencode/chat-completions stream event". Close with a
-            // schema-valid terminal chunk that still carries the failure text.
+            // Strict OpenAI clients validate every frame against
+            // chat.completion.chunk. An extra top-level `error` key fails that
+            // schema ("Invalid opencode/chat-completions stream event"), so the
+            // failure text travels in delta.content and the frame carries only
+            // spec fields.
             if (!sseFinished) {
               res.write(
                 "data: " +
@@ -17019,8 +17020,13 @@ const handleHttpRequest = async (req, res) => {
                   object: "chat.completion.chunk",
                   created: sseCreated || Math.floor(Date.now() / 1000),
                   model,
-                  choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-                  error: { message: failure },
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { content: "Stream error: " + failure },
+                      finish_reason: "stop",
+                    },
+                  ],
                 }) +
                 "\n\n",
               );
