@@ -3,6 +3,7 @@
 Contract: `gc-mxcpl6jm`
 Gate: `node tests/agent-runtime-tls-metrics-check.js`
 Marker: `AGENT_RUNTIME_TLS_METRICS_OK`
+Stream/routing gate: `node tests/stream-terminal-frame-check.js` -> `TEXT_INTEGRITY_STRICT_OK` (contract `gc-mxcsndcw`)
 
 ## 1. Why a provider failure stops execution, and what the marker is for
 
@@ -57,9 +58,9 @@ runs the free model through the same agent path and tool loop.
 
 `node tests/model-fleet-check.js` reads `data/models.db` and sends one tiny
 tool-bearing chat turn per chat model. Current result: `PROBED=16`, 10 chat
-models answered (8 returned a real tool call), 6 audio/guard models were
-reported `NON_CHAT` by capability, 0 failures. `MODEL_FLEET_OK` prints only when
-every chat model answers.
+models answered (9 returned a real tool call, 1 answered without one), 6
+audio/guard models were reported `NON_CHAT` by capability, 0 rate-limited,
+0 failures. `MODEL_FLEET_OK` prints only when every chat model answers.
 
 ## 3. End-to-end metrics (server log + tool execution)
 
@@ -123,6 +124,8 @@ node tests/agent-runtime-tls-metrics-check.js --only=marker
 node tests/agent-runtime-tls-metrics-check.js --only=limits
 ZC_AGENT_ID=code-guru node tests/agent-runtime-tls-metrics-check.js --only=agent
 node tests/model-fleet-check.js
+node tests/text-integrity-check.js
+node tests/stream-terminal-frame-check.js
 ```
 
 ## 7. Limits (honest)
@@ -137,3 +140,80 @@ node tests/model-fleet-check.js
   bounds every prompt we send to it.
 - TLS is proven with a temporary Caddy instance on a loopback high port, not by
   applying the edge to port 443.
+
+## 8. Stream integrity and route attribution
+
+Contract `gc-mxcsndcw` (marker `TEXT_INTEGRITY_STRICT_OK`), commits `528bf59`
+and `626fa44`, live `api_sha=edbdc8f6`.
+
+### 8.1 Route label is never null
+
+`PROXY_ROUTE` logged `smartRoute: null` for every direct model, because the
+field was the Smart Route group id. It now logs `"direct"`:
+
+```
+04:48:33 PROXY_ROUTE {"model":"deepseek/deepseek-v4.1-flash:free",...,"smartRoute":"direct","stream":true}
+04:49:14 PROXY_ROUTE {"model":"auto",...,"smartRoute":1,"stream":true}
+```
+
+### 8.2 Virtual ids never reach the provider catalog
+
+`trackModelUsage` resolves a model for its usage row, and that lookup logged a
+false `MODEL_NOT_FOUND {"model":"auto"}` before routing ran. Mission, agent ids,
+Smart Route virtual ids (`auto`, `auto:<id>`) and the rebuild probe id `r2t` are
+skipped by `shouldSkipModelUsage` in `lib/text-integrity.js`, called from
+`trackModelUsage` in `api.js`. After the fix no `"model":"auto"` and no
+`"model":"r2t"` warning appears.
+
+### 8.3 Tool schemas always carry `parameters`
+
+A client may send a function tool without `parameters` (a zero-argument tool).
+sandbase rejected the whole body with
+`tools[1].function: missing field parameters`; nvidia tolerated it, so the call
+silently fell back. `normalizeTools` now fills
+`{"type":"object","properties":{}}` before forwarding. Live proof: a streaming
+call with a parameters-less tool returned 200 from `custom_2`.
+
+### 8.4 Strict SSE terminal frame
+
+When the upstream failed after the first byte, the gateway wrote a bare
+`{error}` frame. Strict clients reject any non-`chat.completion.chunk` event
+with `Invalid opencode/chat-completions stream event`. The terminal frame now
+carries only spec fields and puts the message in `delta.content` (stream
+failure branch in `api.js`).
+
+### 8.5 Live UTF-8 proof
+
+`STREAM_TEXT_INTACT` records the text the client receives:
+
+```
+04:48:37 STREAM_TEXT_INTACT {"model":"deepseek/deepseek-v4.1-flash:free","provider":"custom_2","assembled_chars":16,"assembled_bytes":44,"replacement_chars":0,"sha256":"4638caaa5d74b9a8"}
+```
+
+The request was `stream:true`; content was `স্ট্রিম ঠিক আছে।` with 25 frames,
+0 bad JSON, `[DONE]` present, 44 bytes for 16 characters (Bengali is
+multi-byte) and 0 U+FFFD. Transport decoding is stateful UTF-8
+(`provider/transport.js`), so a character split across chunks cannot become
+U+FFFD here.
+
+### 8.6 Client and session provenance
+
+| Question | Table or file |
+| --- | --- |
+| who called, from which workspace | `mcp_connections` (`lib/mcp-ledger.js`): client, client_id, client_source, protocol_version, handshake_status, session_id, workspace_dir, tools_list |
+| which session, editor, directory | `session_log` (`lib/session-log-store.js`): editor, client_id, client_source, working_dir, working_dir_id, workspace_id, protocol fields |
+| per-request attribution | `request_log` (`api.js`): req_id, session_id, editor, agent, model, provider, upstream_provider, tokens |
+| OS, device, editor version | `sessions.json` `metadata` (`lib/session-registry.js`), filled only from `x-os-platform`, `x-editor-version`, `x-device-info` headers in `api.js`; never auto-detected |
+
+Observed handshakes: `OpenCode 2.4.5` (protocol `2025-11-25`),
+`vscode-agent-host/1.149.0` and `Mission Barisal Sync/1.0.0` (header identity),
+all from `127.0.0.1`; workspace `1230e4f46f70` = `/home/sahon/zombiebd`.
+
+### 8.7 Limits
+
+- The foreign characters (`架构`, `estructure`) were already inside the stored
+  incoming request text; where they entered is `UNVERIFIED`. From the gateway
+  outward the path is proven clean by 8.5.
+- `hardening-check` reports 25 pass and 4 fail, all four local-CA TLS
+  (`unable to get local issuer certificate`). That is an environment trust
+  problem, not a regression of this change.
