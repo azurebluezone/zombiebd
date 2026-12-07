@@ -83,6 +83,13 @@ function isForwardProtocolVersion(version) {
  */
 const EDITOR_PROFILES = Object.freeze([
   Object.freeze({
+    id: "main-sync",
+    label: "Mission Barisal Sync",
+    transport: "http",
+    match: [/main-sync/i, /mission barisal sync/i],
+    notes: "Internal adapter client; completes initialize + initialized and declares its agent id.",
+  }),
+  Object.freeze({
     id: "opencode",
     label: "OpenCode",
     transport: "stdio+http",

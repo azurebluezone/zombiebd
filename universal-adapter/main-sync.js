@@ -75,6 +75,16 @@ const TTL_MS = Number(process.env.MAIN_SYNC_TTL_MS || 30000);
 const RETRY_MS = Number(process.env.MAIN_SYNC_RETRY_MS || 5000);
 const CALL_TIMEOUT_MS = Number(process.env.MAIN_SYNC_TIMEOUT_MS || 20000);
 
+// ── Client identity + handshake ─────────────────────────────────────────────
+// The adapter is a real MCP client, so it must say who it is on every call.
+// Without these headers the gateway can only report "unknown" — the exact gap
+// this sync closes. The session id is minted by the gateway's initialize and
+// echoed on every later request.
+const CLIENT_ID = "main-sync";
+const CLIENT_NAME = "Mission Barisal Sync";
+const CLIENT_VERSION = "1.0.0";
+const CLIENT_PROTOCOL = "2025-11-25";
+
 const netMod = require("net");
 const { spawn } = require("child_process");
 
@@ -184,8 +194,14 @@ const state = {
 /**
  * Minimal JSON-RPC client. Only HTTP is expected in practice, but the main
  * server can also be reached over HTTPS (tunnel), so both are supported.
+ *
+ * Identity headers ride on every request and the gateway's Mcp-Session-Id
+ * response header is captured for the rest of the session.
  */
-function rpc(method, params = {}) {
+let LAST_RESPONSE_HEADERS = {};
+
+function rpc(method, params = {}, options = {}) {
+  const opts = options || {};
   return new Promise((resolve, reject) => {
     let u;
     try {
@@ -194,7 +210,27 @@ function rpc(method, params = {}) {
       return reject(e);
     }
     const lib = u.protocol === "https:" ? require("node:https") : require("node:http");
-    const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+    const envelope = { jsonrpc: "2.0", method, params };
+    // A JSON-RPC notification has no id and expects no result body (202).
+    if (!opts.notification) envelope.id = 1;
+    const payload = JSON.stringify(envelope);
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+      // Declare the client on every request, not only at initialize: a
+      // tools/list on a fresh socket must still resolve to this client.
+      "X-MCP-Client-Name": CLIENT_NAME,
+      "X-Client-Name": CLIENT_NAME,
+      "X-MCP-Client-Id": CLIENT_ID,
+      "X-Agent-Id": CLIENT_ID,
+      "User-Agent": CLIENT_NAME + "/" + CLIENT_VERSION + " (main-sync)",
+      // Gate for api.js privileged tools. Omitted when no token is
+      // configured so the request stays identical to the old behaviour —
+      // the 401 from upstream then remains the honest failure signal.
+      ...(UPSTREAM_TOKEN ? { Authorization: `Bearer ${UPSTREAM_TOKEN}` } : {}),
+    };
+    if (opts.session) headers["Mcp-Session-Id"] = opts.session;
     const req = lib.request(
       {
         method: "POST",
@@ -203,21 +239,16 @@ function rpc(method, params = {}) {
         path: u.pathname + u.search,
         // The tunnel uses a publicly trusted certificate; the loopback direct
         // link does not need TLS at all. Verification stays ON.
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-          // Gate for api.js privileged tools. Omitted when no token is
-          // configured so the request stays identical to the old behaviour —
-          // the 401 from upstream then remains the honest failure signal.
-          ...(UPSTREAM_TOKEN ? { Authorization: `Bearer ${UPSTREAM_TOKEN}` } : {}),
-        },
+        headers,
         timeout: CALL_TIMEOUT_MS,
       },
       (res) => {
+        LAST_RESPONSE_HEADERS = res.headers || {};
         let data = "";
         res.on("data", (c) => (data += c));
         res.on("end", () => {
+          // 202 / empty body is the correct answer to a notification.
+          if (res.statusCode === 202 || !data.trim()) return resolve(undefined);
           let parsed;
           try {
             parsed = JSON.parse(data);
@@ -246,6 +277,74 @@ function rpc(method, params = {}) {
   });
 }
 
+// One handshake per process. Reset on failure so the next refresh retries.
+const session = {
+  id: "",
+  protocolVersion: "",
+  initialized: false,
+  inflight: null,
+};
+
+/**
+ * Complete the MCP handshake once: initialize -> capture Mcp-Session-Id and
+ * negotiated protocol -> notifications/initialized. Every later request
+ * carries the session id. Failure leaves the session unset so the circuit
+ * breaker's next probe retries the full handshake.
+ */
+function initializeSession() {
+  if (session.initialized) return Promise.resolve(session);
+  if (session.inflight) return session.inflight;
+  const p = rpc(
+    "initialize",
+    {
+      protocolVersion: CLIENT_PROTOCOL,
+      capabilities: {},
+      clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
+    },
+    { captureHeaders: true },
+  )
+    .then((result) => {
+      const headers = LAST_RESPONSE_HEADERS || {};
+      session.id = String(headers["mcp-session-id"] || "").trim();
+      session.protocolVersion = String(
+        (result && result.protocolVersion) ||
+          headers["mcp-protocol-version"] ||
+          CLIENT_PROTOCOL,
+      ).trim();
+      // Required before any other request. Fire-and-forget notification: no
+      // id, and the gateway answers 202 with an empty body.
+      return rpc(
+        "notifications/initialized",
+        {},
+        { notification: true, session: session.id },
+      );
+    })
+    .then(() => {
+      session.initialized = true;
+      zclog.info("main-sync", "HANDSHAKE_OK", {
+        url: MAIN_URL,
+        client: CLIENT_ID,
+        protocol: session.protocolVersion,
+        session: session.id ? session.id.slice(0, 24) : "",
+      });
+      return session;
+    })
+    .catch((err) => {
+      session.initialized = false;
+      session.id = "";
+      zclog.warn("main-sync", "HANDSHAKE_FAIL", {
+        url: MAIN_URL,
+        error: err.message || String(err),
+      });
+      throw err;
+    });
+  session.inflight = p;
+  p.finally(() => {
+    if (session.inflight === p) session.inflight = null;
+  }).catch(() => {});
+  return p;
+}
+
 /**
  * Re-fetch tools/list. Concurrent callers share one in-flight request.
  * A failure clears the remote list: we never advertise a tool we cannot call.
@@ -269,7 +368,8 @@ function refresh(force = false) {
   }
 
   const t0 = Date.now();
-  state.inflight = rpc("tools/list")
+  state.inflight = initializeSession()
+    .then(() => rpc("tools/list", {}, { session: session.id }))
     .then((result) => {
       const tools = Array.isArray(result && result.tools) ? result.tools : [];
       state.tools = tools;
@@ -353,7 +453,11 @@ function call(name, args) {
     return Promise.reject(open);
   }
   const t0 = Date.now();
-  return rpc("tools/call", { name, arguments: args || {} }).then(
+  return initializeSession()
+    .then(() =>
+      rpc("tools/call", { name, arguments: args || {} }, { session: session.id }),
+    )
+    .then(
     (result) => {
       zclog.info("main-sync", "UPSTREAM_CALL_OK", { tool: name, ms: Date.now() - t0 });
       return result;
@@ -387,6 +491,13 @@ function status() {
     errors: state.errors,
     error: state.error,
     circuit: circuit.stats(),
+    handshake: {
+      status: session.initialized ? "initialized" : "pending",
+      session_id: session.id,
+      protocol: session.protocolVersion,
+      client: CLIENT_ID,
+      client_name: CLIENT_NAME,
+    },
   };
 }
 
@@ -408,8 +519,11 @@ if (typeof timer.unref === "function") timer.unref();
 
 module.exports = {
   URL: MAIN_URL,
+  CLIENT_ID,
+  CLIENT_NAME,
   ensureSynced,
   refresh,
+  initializeSession,
   list,
   has,
   knows,

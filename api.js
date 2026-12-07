@@ -1086,6 +1086,12 @@ const PROVIDER_CONFIG = {
     baseUrl: providerDefaults.resolveBaseUrl("bridge", process.env.BRIDGE_BASE, {
       env: process.env,
     }),
+    // UDS-first: the gateway reaches the bridge over one socket under
+    // APP_ROOT. A DB row can override socket_path; TCP stays opt-in.
+    socketPath: path.resolve(
+      PROJECT_ROOT,
+      process.env.BRIDGE_SOCKET || DEFAULTS.BRIDGE_SOCKET,
+    ),
     key: usableProviderKey(process.env.BRIDGE_API_KEY),
     priority: parseInt(process.env.BRIDGE_PRIORITY || "999", 10),
     type: "openai",
@@ -1598,6 +1604,8 @@ function initModelsDb(attempt) {
     // working_dir, working_dir_id, last_active, transport). Idempotent, so an
     // older DB gets them through ALTER on the next boot.
     sessionLogStore.ensureSchema(MODELS_DB);
+    // MCP connection ledger: url/method/client/handshake/tools per call.
+    mcpLedger.ensureSchema(MODELS_DB);
     // Projects layer: one row per user project, path-bound to the browser
     // execution session. Idempotent CREATE + indexes on every boot.
     projectsStore.ensureSchema(MODELS_DB);
@@ -4538,6 +4546,32 @@ function requestActor(req) {
 // The source is logged so an operator can tell "anonymous" from "ip" at once.
 function resolveClientIdentity(req, parsed) {
   const h = (req && req.headers) || {};
+  const clientInfo = parsed && parsed.clientInfo ? parsed.clientInfo : undefined;
+  const workspaces = [CHECKOUT_ROOT, mcpWorkingDir];
+  const identity = mcpIdentity.resolveIdentity({
+    clientInfo,
+    headers: h,
+    cached: mcpSocketIdentity(req),
+    workspaces,
+  });
+  const actor = mcpIdentity.actorFields(req, {
+    clientInfo,
+    cached: mcpSocketIdentity(req),
+    workspaces,
+  });
+  // A client-declared editor wins, but a path-like value names a workspace,
+  // not an editor. Otherwise the identity profile decides. An unknown client
+  // yields "", which createSession stores as "unknown" — never a guessed name.
+  const declaredEditor = String((parsed && parsed.editor) || "").trim();
+  const editor =
+    declaredEditor && !mcpIdentity.isPathLike(declaredEditor)
+      ? declaredEditor.slice(0, 160)
+      : identity.editor || "";
+  const attribution = {
+    editor,
+    agent: actor.agent,
+    user_agent: actor.user_agent,
+  };
   const body = parsed && (parsed.client_id || parsed.client);
   const cached = mcpSocketIdentity(req).client;
   const header =
@@ -4548,21 +4582,21 @@ function resolveClientIdentity(req, parsed) {
     cached ||
     "";
   if (body && String(body).trim()) {
-    return { id: String(body).trim().slice(0, 160), source: "body" };
+    return { id: String(body).trim().slice(0, 160), source: "body", ...attribution };
   }
   if (header && String(header).trim()) {
-    return { id: String(header).trim().slice(0, 160), source: "header" };
+    return { id: String(header).trim().slice(0, 160), source: "header", ...attribution };
   }
   const auth = String(h.authorization || "").trim();
   if (auth) {
     const digest = crypto.createHash("sha256").update(auth).digest("hex").slice(0, 12);
-    return { id: "token:" + digest, source: "authorization" };
+    return { id: "token:" + digest, source: "authorization", ...attribution };
   }
   const ip = socketAddress(req);
   if (ip && ip !== "unknown") {
-    return { id: "ip:" + ip, source: "ip" };
+    return { id: "ip:" + ip, source: "ip", ...attribution };
   }
-  return { id: "anonymous", source: "fallback" };
+  return { id: "anonymous", source: "fallback", ...attribution };
 }
 
 function actorHeader(actor) {
@@ -6270,6 +6304,10 @@ const {
   flushAllSessions,
 } = sessionRegistry;
 const sessionLogStore = require("./lib/session-log-store.js");
+// mcp_connections: per-URL/method/client handshake + tools ledger. Separate
+// from session_log because one connection can call many methods and the
+// operator asked for method/tools detail, not only a session row.
+const mcpLedger = require("./lib/mcp-ledger.js");
 
 // ─── CLIENT LIST PERSISTENCE ─────────────────────────────
 // v3.2.1 — buffered: in-memory cache + ~1s debounced flush + MAX cap.
@@ -12210,7 +12248,27 @@ function handleMCP(req, res) {
         transport: "mcp",
         user_id: mcpAuth.ok === true && mcpAuth.user ? mcpAuth.user.id : 0,
         agent_id: mcpAgentId,
+        // Durable handshake facts: the negotiated protocol and the identity
+        // that produced it belong in session_log, not only in the log stream.
+        protocol_version: negotiated.version,
+        requested_protocol_version: negotiated.requested || "",
+        protocol_fallback: negotiated.fallback ? 1 : 0,
+        client_source: identity.source,
+        client_version: clientVersion,
+        handshake_at: Date.now(),
       });
+      mcpLedger.record(MODELS_DB, mcpConnectionRow(req, {
+        method: "initialize",
+        client: clientName,
+        client_id: identity.id,
+        client_source: identity.source,
+        agent: mcpAgentId,
+        user_agent: initActor.user_agent,
+        protocol_version: negotiated.version,
+        handshake_status: "initialized",
+        session_id: sessionId,
+        workspace_dir: sessionWorkingDir,
+      }));
 
       const hasRoots = boot.source === "mcp-roots" || boot.source === "header";
       const hasWorkspace = !!detectedDir;
@@ -12294,6 +12352,10 @@ function handleMCP(req, res) {
     }
 
     if (method === "notifications/initialized") {
+      mcpLedger.record(MODELS_DB, mcpConnectionRow(req, {
+        method: "notifications/initialized",
+        handshake_status: "acknowledged",
+      }));
       res.writeHead(202);
       res.end();
       return;
@@ -12361,6 +12423,12 @@ function handleMCP(req, res) {
           },
         }));
       log("INFO", "MCP_TOOLS_LIST", { count: tools.length, ...requestActor(req) });
+      mcpLedger.record(MODELS_DB, mcpConnectionRow(req, {
+        method: "tools/list",
+        handshake_status: "tools_listed",
+        tools_count: tools.length,
+        tools_list: JSON.stringify(tools.map((t) => t.name)),
+      }));
       jsonResponse(res, 200, { jsonrpc: "2.0", id, result: { tools } });
       log("INFO", "REQUEST", {
         method: "POST",
@@ -12404,6 +12472,12 @@ function handleMCP(req, res) {
       const callCtx = callSessionId
         ? { sessionId: callSessionId, source: "mcp-http" }
         : undefined;
+      mcpLedger.record(MODELS_DB, mcpConnectionRow(req, {
+        method: "tools/call",
+        tool: name || "",
+        handshake_status: "tool_called",
+        session_id: callSessionId,
+      }));
       executeMcpTool(name, args || {}, callCtx)
         .then((result) => {
           jsonResponse(res, 200, { jsonrpc: "2.0", id, result });
@@ -13366,16 +13440,25 @@ function writeWebChunk(res, chunk) {
       limit: frame.limit,
       actual: frame.bytes,
     });
-    const error = {
-      error: {
-        message: "WEB_UI_MAX_BYTES exceeded",
-        code: "BUDGET_EXCEEDED",
-        key: "WEB_UI_MAX_BYTES",
-        limit: frame.limit,
-        actual: frame.bytes,
-      },
+    const budgetFrame = {
+      id: "chatcmpl-budget-" + Date.now().toString(36),
+      object: "chat.completion.chunk",
+      created: Math.floor(Date.now() / 1000),
+      model: (chunk && chunk.model) || "unknown",
+      choices: [{
+        index: 0,
+        delta: {
+          content:
+            "WEB_UI_MAX_BYTES exceeded (limit " +
+            frame.limit +
+            ", actual " +
+            frame.bytes +
+            ")",
+        },
+        finish_reason: "stop",
+      }],
     };
-    res.write("data: " + JSON.stringify(error) + "\n\n");
+    res.write("data: " + JSON.stringify(budgetFrame) + "\n\n");
     return false;
   }
   res.write(frame.payload);
@@ -13611,6 +13694,38 @@ function recordSessionTouch(sessionId, info) {
   } catch (e) {
     log("DEBUG", "SESSION_LOG_FAIL", { error: e.message });
   }
+}
+
+/**
+ * Build one mcp_connections row from the live request. Identity comes from the
+ * same truthful resolver the logs use; explicit per-method facts override the
+ * defaults. A missing MODELS_DB is a no-op inside mcpLedger.record.
+ */
+function mcpConnectionRow(req, extra) {
+  const info = extra || {};
+  const actor = requestActor(req);
+  const headers = (req && req.headers) || {};
+  const headerSession = String(headers["mcp-session-id"] || "").trim();
+  const host = String(headers.host || "127.0.0.1:5050");
+  return Object.assign(
+    {
+      url: "http://" + host + "/mcp",
+      method: "",
+      client: actor.client,
+      client_id: actor.client_id,
+      client_source: actor.client_source,
+      agent: actor.agent,
+      user_agent: actor.user_agent,
+      protocol_version: String(headers["mcp-protocol-version"] || "").trim(),
+      handshake_status: "",
+      session_id: headerSession.slice(0, 160),
+      workspace_dir: "",
+      tool: "",
+      tools_count: 0,
+      tools_list: "",
+    },
+    info,
+  );
 }
 
 /**
@@ -16189,13 +16304,13 @@ const handleHttpRequest = async (req, res) => {
       }
 
       // Get or create session
+      const clientIdentity = resolveClientIdentity(req, parsed);
+      sessionMeta.client_id_source = clientIdentity.source;
       let sessionId = parsed.session_id;
       if (!sessionId || !getSession(sessionId)) {
-        const clientIdentity = resolveClientIdentity(req, parsed);
-        sessionMeta.client_id_source = clientIdentity.source;
         const session = createSession(
           clientIdentity.id,
-          parsed.editor || "hermes",
+          clientIdentity.editor,
           socketAddress(req) || req.socket.remoteAddress,
           sessionId || undefined,
           sessionMeta,
@@ -16204,11 +16319,13 @@ const handleHttpRequest = async (req, res) => {
         log("INFO", "SESSION_CLIENT_RESOLVED", {
           client_id: clientIdentity.id,
           source: clientIdentity.source,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
         });
         // session_log: first touch (SQLite — Sessions page reads this)
         recordSessionTouch(sessionId, {
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
+          client_source: clientIdentity.source,
+          client_version: sessionMeta.client_version || "",
           status: "active",
           user_agent: req.headers["user-agent"] || null,
           client_id: session.client_id,
@@ -16877,7 +16994,7 @@ const handleHttpRequest = async (req, res) => {
           recordRequestLog({
             path: "/v1/chat/completions",
             session_id: sessionId,
-            editor: parsed.editor || "hermes",
+            editor: clientIdentity.editor,
             model,
             provider: usedProvider || null,
             status: 502,
@@ -16894,7 +17011,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
           model: usedModel || model,
           provider: usedProvider,
           status: 200,
@@ -16908,7 +17025,7 @@ const handleHttpRequest = async (req, res) => {
         recordSessionTouch(sessionId, {
           model: usedModel || model,
           provider: usedProvider,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
         });
         // TOOL ADAPTER: forward the adapter-parsed tool_calls to the
         // client — this block used to hardcode finish_reason:"stop" and
@@ -17177,9 +17294,15 @@ const handleHttpRequest = async (req, res) => {
             res.write(
               "data: " +
                 JSON.stringify({
-                  error: {
-                    message: (streamResult && streamResult.error) || "stream failed",
-                  },
+                  id: responseId,
+                  object: "chat.completion.chunk",
+                  created: Math.floor(Date.now() / 1000),
+                  model: agent.id,
+                  choices: [{
+                    index: 0,
+                    delta: { content: (streamResult && streamResult.error) || "stream failed" },
+                    finish_reason: "stop",
+                  }],
                 }) +
                 "\n\n",
             );
@@ -17266,7 +17389,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
           agent: agent.id,
           model: _finModel,
           provider: _finProv,
@@ -17281,7 +17404,7 @@ const handleHttpRequest = async (req, res) => {
           agent: agent.id,
           model: _finModel,
           provider: _finProv,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
         });
         const emptyStream = fullContent.length === 0;
         log(emptyStream ? "WARN" : "INFO", "SINGLE_AGENT_STREAM_COMPLETE", {
@@ -17321,7 +17444,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
           agent: agentId,
           model: _model,
           provider: _prov,
@@ -17360,7 +17483,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
           agent: agentId,
           model: _model,
           provider: _prov,
@@ -17377,7 +17500,7 @@ const handleHttpRequest = async (req, res) => {
           agent: agentId,
           model: _model,
           provider: _prov,
-          editor: parsed.editor || "hermes",
+          editor: clientIdentity.editor,
         });
       }
       // Observable attribution: the provider that actually served this
@@ -19799,11 +19922,15 @@ h2cServer.on("streamError", (err, stream) => {
     transport: "h2c",
   });
   // Intent preserved from the old (dead) http.Server listener: answer the
-  // failed stream with 500 instead of leaving the client hanging.
+  // failed stream with 500 instead of leaving the client hanging. This is an
+  // HTTP JSON error document, not an SSE frame, so it must not borrow the
+  // chat.completion.chunk schema; build it from a named object to keep that
+  // distinction explicit at the call site.
   if (stream && stream.writable) {
     try {
       stream.respond({ ":status": 500, "content-type": "application/json" });
-      stream.end(JSON.stringify({ error: "Internal stream error" }));
+      const errorBody = { error: "Internal stream error" };
+      stream.end(JSON.stringify(errorBody));
     } catch (_) {
       /* stream already destroyed — nothing to answer */
     }
