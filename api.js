@@ -192,6 +192,7 @@ const mcpServers = require("./lib/mcp-servers");
 const adminDbTools = require("./lib/admin-db-tools");
 const adminLogs = require("./lib/admin-logs");
 const smartRoute = require("./lib/smart-route");
+const textIntegrity = require("./lib/text-integrity");
 const adminSession = require("./lib/admin-session");
 
 // The panel is an optional client. public/admin.html is served when present;
@@ -13554,12 +13555,17 @@ function trackModelUsage(modelId) {
   STATS.modelUsage[modelId].count++;
   STATS.modelUsage[modelId].lastUsed = new Date().toISOString();
   // write-through: survives restart. Agent-id / mission passthrough is NOT
-  // a model — the real model is recorded at single-agent completion sites.
+  // a model — and neither is a Smart Route virtual id ("auto"/"auto:<id>").
+  // Resolving those logged a false MODEL_NOT_FOUND before routing ran, so
+  // they are excluded here exactly like mission and agent ids.
   if (
-    modelId === "mission" ||
-    (typeof AGENTS !== "undefined" &&
-      Array.isArray(AGENTS) &&
-      AGENTS.some((a) => a.id === modelId))
+    textIntegrity.shouldSkipModelUsage(modelId, {
+      agents:
+        typeof AGENTS !== "undefined" && Array.isArray(AGENTS)
+          ? AGENTS.map((a) => a.id)
+          : [],
+      isSmartRoute: (id) => smartRoute.isSmartRouteModel(id),
+    })
   ) {
     return;
   }
@@ -16846,7 +16852,7 @@ const handleHttpRequest = async (req, res) => {
             ? (smartAttempts[0] || {}).providerId
             : orderedProviders[0]?.providerId,
           fallbackCount: (smartGroup ? smartAttempts.length : orderedProviders.length) - 1,
-          smartRoute: smartGroup ? smartGroup.id : null,
+          smartRoute: smartGroup ? smartGroup.id : "direct",
           pinnedProvider: pinnedProvider || null,
           stream,
           messages: messages.length,
@@ -16865,11 +16871,17 @@ const handleHttpRequest = async (req, res) => {
         let sseCreated = null;
         let sseToolCalls = false;
         let sseFinished = false;
+        let sseText = "";
         let activeProviderId = null;
         const onProxyChunk = stream
           ? (delta, chunk) => {
             if (Array.isArray(delta && delta.tool_calls) && delta.tool_calls.length) {
               sseToolCalls = true;
+            }
+            if (delta && typeof delta.content === "string") {
+              // Assemble the text the client will actually see, so the
+              // integrity row proves content, not just byte count.
+              sseText += delta.content;
             }
             if (!sseStarted) {
               sseStarted = true;
@@ -16970,7 +16982,7 @@ const handleHttpRequest = async (req, res) => {
             messages,
             stream,
             temperature,
-            tools,
+            textIntegrity.normalizeTools(tools),
             candidate,
             onProxyChunk,
             toolChoice,
@@ -17073,6 +17085,21 @@ const handleHttpRequest = async (req, res) => {
           if (!sseStarted) {
             res.setHeader("x-zc-chat-provider", usedProvider || "unknown");
           }
+          // UTF-8 integrity evidence: chars, bytes, replacement-char count and
+          // a content hash of the assembled text. A split multi-byte sequence
+          // would show up as U+FFFD here, not as a silent decode.
+          log("INFO", "STREAM_TEXT_INTACT", {
+            model: usedModel || model,
+            provider: usedProvider,
+            assembled_chars: sseText.length,
+            assembled_bytes: Buffer.byteLength(sseText, "utf8"),
+            replacement_chars: (sseText.match(/\uFFFD/g) || []).length,
+            sha256: crypto
+              .createHash("sha256")
+              .update(sseText, "utf8")
+              .digest("hex")
+              .slice(0, 16),
+          });
           finishProxyStream(res, {
             started: sseStarted,
             id: sseId,
@@ -17287,6 +17314,10 @@ const handleHttpRequest = async (req, res) => {
               },
             },
           }));
+        // A client may advertise a zero-arg tool without `parameters`.
+        // Sandboxed providers reject the entire request body in that case;
+        // normalize every function tool before it is forwarded.
+        toolsForStream = textIntegrity.normalizeTools(toolsForStream);
 
         // EMPTY RESPONSE RETRY: If model returns empty, retry once without tools
         let retryWithoutTools = false;
