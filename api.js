@@ -5142,8 +5142,19 @@ function authFromRequest(req) {
 //      (Bearer or x-api-key) OR a valid session/user key via authFromRequest.
 const PRIVILEGED_MCP_TOOLS = new Set(surfacePolicy.PRIVILEGED_TOOLS);
 
+// ONE NAME for the gate. Aliases and "<server>__" prefixes are resolved
+// before the privilege check, otherwise `run_in_terminal` (alias of the
+// privileged `terminal`) and `x__write_file` would walk straight past it —
+// reproduced live: run_in_terminal ran `id -un` with no token at all.
+function canonicalToolName(name) {
+  let resolved = resolveToolAlias(name);
+  const alias = TOOL_ALIASES[resolved];
+  if (alias && alias.target) resolved = alias.target;
+  return resolved;
+}
+
 function isPrivilegedMcpTool(name) {
-  return surfacePolicy.isPrivilegedTool(name);
+  return surfacePolicy.isPrivilegedTool(canonicalToolName(name));
 }
 
 // Constant-time admin token compare (hash both sides, one helper).

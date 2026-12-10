@@ -32,6 +32,38 @@ ADAPTER_TOOL_SOURCE=local      # adapter sandbox only (old behaviour)
 
 ---
 
+### Does MCP need a token?
+
+Short answer: **no for reading, yes for running.** The server itself starts and
+serves `/mcp` with no credential at all — an MCP client connects, lists 109
+tools and reads files/sessions/memory anonymously. What needs a token is the
+subset that can change the machine.
+
+| Without a token | With `Authorization: Bearer <ADMIN_API_KEY>` |
+|---|---|
+| connect, `tools/list`, `initialize` | same, plus: |
+| `read_file`, `list_directory`, `glob`, `grep`, `read_ssot`, `read_syllabus` | `terminal` / `run_in_terminal`, `exec` |
+| `web_search`, `calculate`, `get_time`, `memory_search`, agents, OCR/TTS | `write_file` / `create_file`, `delete_file`, `rename_file` |
+| everything under `docs/`, `lib/`, `data/` | `db_query`, `db_list_tables`, `env_get`, `http_request` |
+| | `set_working_dir`, `browse_cdp`, `open_browser` |
+
+The privileged set is `PRIVILEGED_TOOLS` in `modules/surface-policy.js`. Two
+rules the gate enforces, both regression-tested:
+
+1. **Aliases inherit privilege.** `run_in_terminal` is `terminal`, so it needs
+   the token too (`isPrivilegedMcpTool()` canonicalises the name *before*
+   checking). Before this fix the alias ran `id -un` with no token at all.
+2. **Prefixes do not launder privilege.** `public-api__terminal` is still
+   `terminal`; `resolveToolAlias()` runs before the privilege check.
+
+A third path exists for trusted local surfaces: `/api/mission` executes tools
+in-process and only honours privilege when `MISSION_ALLOW_PRIVILEGED=true`.
+When no token is configured at all the gate **fails closed** (deny) — it never
+falls open. `ADMIN_TOKEN` / `ADMIN_API_KEY` / `MCP_ADMIN_TOKEN` are all
+accepted as the Bearer value; the first non-empty one wins.
+
+---
+
 ### Editor tool names (aliases)
 
 An agent that grew up on VS Code/Copilot asks for `run_in_terminal`,

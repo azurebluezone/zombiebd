@@ -134,7 +134,7 @@ function rpc(payload, timeoutMs = 20000) {
   return new Promise((resolve) => {
     const body = JSON.stringify(payload);
     const req = http.request(
-      { host: HOST, port: PORT, path: "/mcp", method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Content-Length": Buffer.byteLength(body) }, timeout: timeoutMs },
+      { host: HOST, port: PORT, path: "/mcp", method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Content-Length": Buffer.byteLength(body), ...(process.env.ADMIN_API_KEY ? { Authorization: "Bearer " + process.env.ADMIN_API_KEY } : {}) }, timeout: timeoutMs },
       (res) => {
         let data = "";
         res.on("data", (c) => (data += c));
@@ -202,9 +202,34 @@ const text = (r) => (r && r.result && r.result.content && r.result.content[0] &&
     for (const [alias, args, target] of aliasCalls) {
       const out = await rpc({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: alias, arguments: args } });
       const body = text(out);
-      check("alias " + alias + " runs " + target, !!(out && out.result) && !/Tool not found/i.test(body), body.slice(0, 50).replace(/\n/g, " "));
+      // Two things can prove the alias dispatched:
+      //   - it ran (`result`), when the target is not privileged, or
+      //   - it was refused by name as the *target's* privilege. A privileged
+      //     alias must never run tokenless, so "denied" is the pass there.
+      const ran = !!(out && out.result) && !/Tool not found/i.test(body);
+      const deniedAsPrivileged = !!(out && out.error) && /privileged tool/.test(out.error.message || "");
+      if (ran) {
+        check("alias " + alias + " runs " + target, true, body.slice(0, 50).replace(/\n/g, " "));
+      } else {
+        check("alias " + alias + " reaches " + target + " (needs a token)", deniedAsPrivileged, deniedAsPrivileged ? "denied -> " + target : body.slice(0, 60).replace(/\n/g, " "));
+      }
     }
     check("alias names are published", names.includes("run_in_terminal") && names.includes("grep_search") && names.includes("memory"), "8 aliases");
+
+    // The gate must see through aliases and "<server>__" prefixes: an alias of
+    // a privileged tool is privileged. Regression for run_in_terminal running
+    // `id -un` with no token.
+    const savedKey = process.env.ADMIN_API_KEY;
+    delete process.env.ADMIN_API_KEY;
+    for (const [name, args] of [
+      ["run_in_terminal", { command: "id -un" }],
+      ["create_file", { filePath: "/tmp/zc-gate-should-not-exist.txt", file_text: "x" }],
+      ["public-api__terminal", { command: "id -un" }],
+    ]) {
+      const out = await rpc({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name, arguments: args } });
+      check("gate covers " + name, !!(out && out.error && out.error.code === -32001), out.error ? "denied" : "ALLOWED");
+    }
+    if (savedKey) process.env.ADMIN_API_KEY = savedKey;
 
     const info = await rpc({
       jsonrpc: "2.0",
