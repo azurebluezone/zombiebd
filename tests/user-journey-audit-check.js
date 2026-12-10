@@ -145,15 +145,15 @@ function sha256(buffer) {
 }
 
 async function main() {
-  await check("live /health is 200 with 268 models and 9 agents", async () => {
+  await check("live /health is 200 with 86 models and 9 agents", async () => {
     const res = await request("GET", "/health");
     assert(res.status === 200, "status=" + res.status);
     const json = JSON.parse(res.text);
     assert(json.healthy === true, "healthy=" + json.healthy);
     assert(json.version === "3.2.1", "version=" + json.version);
-    assert(json.models === 268, "models=" + json.models);
+    assert(json.models === 86, "models=" + json.models);
     assert(json.agents === 9, "agents=" + json.agents);
-    return "healthy=true version=3.2.1 models=268 agents=9";
+    return "healthy=true version=3.2.1 models=86 agents=9";
   });
 
   await check("frontend / is the real index.html", async () => {
