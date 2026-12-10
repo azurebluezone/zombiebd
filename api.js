@@ -128,6 +128,8 @@ const adminAuth = require("./lib/admin-auth.js");
 const usersAuth = require("./lib/users-auth.js");
 const fsScope = require("./lib/fs-scope.js");
 const toolPaths = require("./lib/tool-paths.js");
+const deviceLink = require("./modules/device-link.js");
+const connectPages = require("./public/connect-approve.js");
 const missionPrivilege = require("./lib/mission-privilege.js");
 const {
   loadProcessEnv,
@@ -1443,6 +1445,46 @@ function initModelsDb(attempt) {
     MODELS_DB.prepare(
       "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER DEFAULT 0)"
     ).run();
+    // Device handshake — an MCP client that arrives without a browser session
+    // is parked on a device_link_requests row; the browser approves it and
+    // mints a device key. Owned by modules/device-link.js.
+    MODELS_DB.exec(`
+      CREATE TABLE IF NOT EXISTS device_link_requests (
+        link_id TEXT PRIMARY KEY,
+        client_hint TEXT DEFAULT '',
+        declared_origin TEXT DEFAULT '',
+        transport TEXT DEFAULT '',
+        workspace_dir TEXT DEFAULT '',
+        user_agent TEXT DEFAULT '',
+        session_id TEXT DEFAULT '',
+        tools_count INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'pending',
+        created_at INTEGER DEFAULT 0,
+        expires_at INTEGER DEFAULT 0,
+        approved_by INTEGER DEFAULT 0,
+        approved_at INTEGER DEFAULT 0,
+        device_key_prefix TEXT DEFAULT ''
+      );
+      CREATE TABLE IF NOT EXISTS device_keys (
+        key_hash TEXT PRIMARY KEY,
+        token_prefix TEXT DEFAULT '',
+        user_id INTEGER NOT NULL,
+        session_id TEXT DEFAULT '',
+        client_hint TEXT DEFAULT '',
+        declared_origin TEXT DEFAULT '',
+        browser_origin TEXT DEFAULT '',
+        origin_mode TEXT DEFAULT '',
+        status TEXT DEFAULT 'active',
+        created_at INTEGER DEFAULT 0,
+        expires_at INTEGER DEFAULT 0,
+        last_seen INTEGER DEFAULT 0,
+        last_connection TEXT DEFAULT '',
+        requests INTEGER DEFAULT 0,
+        connections INTEGER DEFAULT 0,
+        tools_count INTEGER DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_keys_user ON device_keys(user_id);
+    `);
     // Gateway telemetry — ONE database holds every table/column this
     // gateway needs: request log, session log, provider/model/agent/tool stats.
     MODELS_DB.exec(`
@@ -12228,6 +12270,118 @@ function refreshMcpConfigToolList() {
   }
 }
 
+// ── Device handshake gate (see modules/device-link.js) ──────────────────────
+// A client is admitted when ANY of these holds:
+//   - it presents its device key (dmh_…) — the browser approved that client
+//   - it carries a live browser session / API key (authorization, x-api-key,
+//     session cookie) — the original path, untouched
+//   - DEVICE_LINK_MODE=open — handshake disabled on purpose
+// Otherwise the client is PARKED, not rejected: it gets a link the operator
+// opens in the browser, approves, and the same client works from then on.
+const DEVICE_KEY_HEADER = "x-mcp-device-key";
+const DEVICE_PUBLIC_METHODS = new Set([
+  "initialize",
+  "ping",
+  "tools/list",
+  "notifications/initialized",
+  "resources/list",
+  "prompts/list",
+]);
+
+function deviceKeyFromRequest(req) {
+  const h = String(req.headers[DEVICE_KEY_HEADER] || "").trim();
+  if (h) return h;
+  const auth = String(req.headers["authorization"] || "");
+  if (auth.startsWith("Bearer dmh_")) return auth.slice(7).trim();
+  return "";
+}
+
+// Approval URLs must point at whatever origin the caller verified. Behind the
+// edge proxy APP_URL is already that origin; a LAN client that reached us on
+// https://192.168.x.x/ gets that origin instead of a 127.0.0.1 it cannot use.
+function handshakeOrigin(req) {
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() ||
+    (adminAuth.requestIsSecure(req) ? "https" : "http");
+  const fwdHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const host = fwdHost || String(req.headers.host || "").trim();
+  if (!host) return publicBaseUrl();
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host)) return publicBaseUrl();
+  return proto + "://" + host;
+}
+
+/**
+ * Returns null when the request may proceed, or {status, payload} when it is
+ * parked / refused. `res === null` marks an in-process (trusted) call.
+ */
+function deviceGate(req, res, method, message) {
+  if (res === null) return null; // in-process call, already gated by mission
+  if (deviceLink.MODE === "open") return null;
+
+  const deviceKey = deviceKeyFromRequest(req);
+  if (deviceKey) {
+    const v = deviceLink.verifyDeviceKey(MODELS_DB, deviceKey);
+    if (v.ok) {
+      req.zcDeviceKey = deviceKey;
+      req.zcDeviceUser = v.user;
+      deviceLink.watchConnection(MODELS_DB, deviceKey, String(req.headers["mcp-session-id"] || ""), 0);
+      return null;
+    }
+    if (v.code === 403) {
+      return { status: 403, payload: rpcError(message, v.code, v.reason) };
+    }
+    // An unknown key is treated as "no key": the client may be parked again.
+  }
+
+  const auth = authFromRequest(req);
+  if (auth && auth.ok === true) return null;
+
+  // No credential: allow the read-only catalogue so a client can decide what to
+  // do, and park every call that would run something.
+  if (DEVICE_PUBLIC_METHODS.has(method)) return null;
+
+  const link = deviceLink.createPending(MODELS_DB, {
+    client_hint: deviceLink.newClientHint(req, { client_name: req.headers["x-mcp-client-name"] }),
+    declared_origin: req.headers["origin"] || "",
+    transport: req.headers["mcp-session-id"] ? "http-session" : "http",
+    workspace_dir: String(req.headers["x-mcp-client-dir"] || ""),
+    user_agent: req.headers["user-agent"],
+    session_id: String(req.headers["mcp-session-id"] || ""),
+  });
+  const origin = handshakeOrigin(req);
+  const approveUrl = origin + "/connect/approve/" + link.link_id;
+  log("INFO", "DEVICE_LINK_CREATED", { link: link.link_id, client: req.headers["x-mcp-client-name"] || "", approve: approveUrl });
+  return {
+    status: 428,
+    payload: {
+      jsonrpc: "2.0",
+      id: message.id === undefined ? null : message.id,
+      error: {
+        code: -32001,
+        message:
+          "Precondition Required: no browser session on this client. Open " +
+          approveUrl +
+          " in the browser, sign in, and approve. The link expires in " +
+          Math.round(deviceLink.PENDING_TTL_MS / 60000) +
+          " minutes.",
+        data: {
+          need: "device_handshake",
+          link_id: link.link_id,
+          approve_url: approveUrl,
+          expires_at: link.expires_at,
+        },
+      },
+    },
+  };
+}
+
+function rpcError(message, code, text) {
+  return {
+    jsonrpc: "2.0",
+    id: message && message.id !== undefined ? message.id : null,
+    error: { code, message: text },
+  };
+}
+
 function handleMCP(req, res) {
   const startTime = Date.now();
   touchClientRegistry(req);
@@ -12268,6 +12422,12 @@ function handleMCP(req, res) {
     }
 
     const { id, method, params } = message;
+
+    const deviceVerdict = deviceGate(req, res, method, message);
+    if (deviceVerdict) {
+      jsonResponse(res, deviceVerdict.status, deviceVerdict.payload);
+      return;
+    }
 
     const headerCheck = mcpProtocol.validateMcpHeaders(req.headers);
     if (!headerCheck.ok) {
@@ -18514,6 +18674,138 @@ const handleHttpRequest = async (req, res) => {
       res.end(html);
       return;
     }
+    // ─── GET /connect/approve/:id — browser half of the device handshake ──
+    // Reached from the 428 that a parked MCP client returns. The page never
+    // holds the key; POST below mints one and stores only its hash.
+    if (url.startsWith("/connect/approve/") && method === "GET") {
+      const linkId = url.slice("/connect/approve/".length).replace(/\/+$/, "");
+      const row = deviceLink.getPending(MODELS_DB, linkId);
+      const auth = authFromRequest(req);
+      let state = "pending";
+      if (!row) state = "unknown";
+      else if (row.status !== "pending") state = row.status;
+      else if (Number(row.expires_at) && Number(row.expires_at) < Date.now()) {
+        MODELS_DB.prepare("UPDATE device_link_requests SET status = 'expired' WHERE link_id = ?").run(linkId);
+        state = "expired";
+      }
+      const html = connectPages.renderApprovePage({
+        state: state === "unknown" ? "expired" : state,
+        link_id: linkId,
+        client_hint: row ? row.client_hint : "",
+        declared_origin: row ? row.declared_origin : "",
+        transport: row ? row.transport : "",
+        workspace_dir: row ? row.workspace_dir : "",
+        tools_count: row ? row.tools_count : 0,
+        device_key_prefix: row ? row.device_key_prefix : "",
+        user_name: row && row.approved_by
+          ? (MODELS_DB.prepare("SELECT name FROM users WHERE id = ?").get(row.approved_by) || {}).name
+          : "",
+        session_user: auth && auth.ok === true ? auth.user.name : "",
+      });
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(html);
+      return;
+    }
+
+    // ─── POST /api/connect/approve — mint the device key for that client ──
+    if (url === "/api/connect/approve" && method === "POST") {
+      const body = await readBody(req);
+      let p = {};
+      try { p = body ? JSON.parse(body) : {}; } catch (_) {
+        jsonResponse(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      const linkId = String(p.link_id || "").trim();
+      const row = deviceLink.getPending(MODELS_DB, linkId);
+      if (!row) { jsonResponse(res, 404, { ok: false, error: "unknown link" }); return; }
+      if (row.status !== "pending") {
+        jsonResponse(res, 409, { ok: false, error: "link already " + row.status });
+        return;
+      }
+      if (Number(row.expires_at) && Number(row.expires_at) < Date.now()) {
+        MODELS_DB.prepare("UPDATE device_link_requests SET status = 'expired' WHERE link_id = ?").run(linkId);
+        jsonResponse(res, 410, { ok: false, error: "link expired" });
+        return;
+      }
+      // Two ways in, exactly like an editor sign-in: an API key typed into the
+      // form, or the browser session the operator already has.
+      const typedKey = String(p.api_key || "").trim();
+      if (typedKey) {
+        const user = userRowByApiKey(typedKey);
+        if (!user) { jsonResponse(res, 401, { ok: false, error: "invalid api key" }); return; }
+        const verdict = deviceLink.authorize(MODELS_DB, user.id, row.declared_origin, {
+          browser_origin: req.headers.origin || req.headers.referer || "",
+        });
+        if (!verdict.ok) { jsonResponse(res, verdict.code || 403, { ok: false, error: verdict.reason }); return; }
+        const key = deviceLink.issueDeviceKey(MODELS_DB, verdict.user, {
+          session_id: String((authFromRequest(req) || {}).session?.id || ""),
+          client_hint: row.client_hint,
+          declared_origin: row.declared_origin,
+          browser_origin: handshakeOrigin(req),
+        });
+        MODELS_DB.prepare(
+          "UPDATE device_link_requests SET status = 'approved', approved_by = ?, approved_at = ?, device_key_prefix = ? WHERE link_id = ?",
+        ).run(verdict.user.id, Date.now(), key.slice(0, 15), linkId);
+        log("INFO", "DEVICE_LINK_APPROVED", { link: linkId, user: verdict.user.name, via: "api_key" });
+        jsonResponse(res, 200, { ok: true, link_id: linkId, device_key: key, user: usersAuth.publicUser(verdict.user) });
+        return;
+      }
+      const auth = authFromRequest(req);
+      if (!auth || auth.ok !== true) {
+        jsonResponse(res, 401, { ok: false, error: "sign in first, or send api_key" });
+        return;
+      }
+      const verdict = deviceLink.authorize(MODELS_DB, auth.user.id, row.declared_origin, {
+        browser_origin: handshakeOrigin(req),
+      });
+      if (!verdict.ok) { jsonResponse(res, verdict.code || 403, { ok: false, error: verdict.reason }); return; }
+      const key = deviceLink.issueDeviceKey(MODELS_DB, verdict.user, {
+        session_id: String((auth.session && auth.session.id) || ""),
+        client_hint: row.client_hint,
+        declared_origin: row.declared_origin,
+        browser_origin: handshakeOrigin(req),
+      });
+      MODELS_DB.prepare(
+        "UPDATE device_link_requests SET status = 'approved', approved_by = ?, approved_at = ?, device_key_prefix = ? WHERE link_id = ?",
+      ).run(verdict.user.id, Date.now(), key.slice(0, 15), linkId);
+      log("INFO", "DEVICE_LINK_APPROVED", { link: linkId, user: verdict.user.name, via: "session" });
+      jsonResponse(res, 200, { ok: true, link_id: linkId, device_key: key, user: usersAuth.publicUser(verdict.user) });
+      return;
+    }
+
+    // ─── GET /api/connect/status/:id — poll from the page or a script ──
+    if (url.startsWith("/api/connect/status/") && method === "GET") {
+      const linkId = url.slice("/api/connect/status/".length).split("?")[0];
+      const row = deviceLink.getPending(MODELS_DB, linkId);
+      if (!row) { jsonResponse(res, 404, { ok: false, error: "unknown link" }); return; }
+      const expired = row.status === "pending" && Number(row.expires_at) < Date.now();
+      jsonResponse(res, 200, {
+        ok: true,
+        link_id: linkId,
+        status: expired ? "expired" : row.status,
+        client_hint: row.client_hint,
+        expires_at: row.expires_at,
+      });
+      return;
+    }
+
+    // ─── POST /api/connect/revoke — logout really kills the device ──
+    if (url === "/api/connect/revoke" && method === "POST") {
+      const auth = authFromRequest(req);
+      if (!auth || auth.ok !== true) { jsonResponse(res, 401, { ok: false, error: "sign in first" }); return; }
+      const body = await readBody(req);
+      let p = {};
+      try { p = body ? JSON.parse(body) : {}; } catch (_) {}
+      const prefix = String(p.token_prefix || "").trim();
+      const all = p.all === true;
+      const result = all
+        ? MODELS_DB.prepare("UPDATE device_keys SET status = 'revoked' WHERE user_id = ? AND status = 'active'").run(auth.user.id)
+        : MODELS_DB.prepare("UPDATE device_keys SET status = 'revoked' WHERE user_id = ? AND token_prefix = ?").run(auth.user.id, prefix);
+      log("INFO", "DEVICE_KEY_REVOKED", { user: auth.user.name, all, prefix, count: Number(result.changes || 0) });
+      jsonResponse(res, 200, { ok: true, revoked: Number(result.changes || 0) });
+      return;
+    }
+
     if ((url === "/login" || url === "/login/") && method === "GET") {
       const html = renderUserAuthPage("login");
       res.writeHead(200, {
@@ -18805,6 +19097,13 @@ const handleHttpRequest = async (req, res) => {
         MODELS_DB.prepare("DELETE FROM sessions WHERE token = ?").run(token);
         if (row) {
           MODELS_DB.prepare("UPDATE users SET session_cookie = '' WHERE id = ?").run(row.user_id);
+          // Logout = the device handshake dies with the browser session that
+          // minted it. Otherwise a key issued from this browser would outlive
+          // the login it was approved from.
+          const dead = MODELS_DB.prepare(
+            "UPDATE device_keys SET status = 'revoked' WHERE user_id = ? AND status = 'active'",
+          ).run(row.user_id);
+          log("INFO", "DEVICE_KEYS_REVOKED_ON_LOGOUT", { user_id: row.user_id, revoked: Number(dead.changes || 0) });
         }
       }
       jsonResponseCookie(res, 200, { ok: true }, usersAuth.clearSessionCookie());

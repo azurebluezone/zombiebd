@@ -32,6 +32,101 @@ ADAPTER_TOOL_SOURCE=local      # adapter sandbox only (old behaviour)
 
 ---
 
+### Where the MCP client lives (it is the OS, not the editor)
+
+An editor's MCP server entry is a file in your **home directory**. That is why
+the tools are callable from every folder on the machine once it is installed —
+the editor runs with your user, and the gateway resolves paths for that user:
+
+| Editor | Config file (Linux) | Windows | macOS |
+|---|---|---|---|
+| VS Code (user scope) | `~/.config/Code/User/mcp.json` | `%APPDATA%\Code\User\mcp.json` | `~/Library/Application Support/Code/User/mcp.json` |
+| VS Code Copilot | `~/.config/Code/User/globalStorage/mcp.json` | same tree | same tree |
+| Cursor | `~/.cursor/mcp.json` | `%USERPROFILE%\.cursor\mcp.json` | same |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` | same | same |
+| Claude Desktop | `~/.config/Claude/claude_desktop_config.json` | `%APPDATA%\Claude\...` | `~/Library/Application Support/Claude/...` |
+| OpenCode | `~/.config/opencode/opencode.jsonc` | same | same |
+| Zed | `~/.config/zed/settings.json` (`context_servers`) | — | — |
+| Continue | `~/.continue/config.json` | same | same |
+
+`node install-mcp.js` writes the right entry into every destination it finds
+(merging, never replacing, with a timestamped `.bak`):
+
+```
+node install-mcp.js --list                 # table above + which ones exist
+node install-mcp.js                        # install into detected editors
+node install-mcp.js --client vscode        # one editor
+node install-mcp.js --print cursor         # show the JSON, change nothing
+node install-mcp.js --client vscode --uninstall
+```
+
+Two headers make "any folder" true rather than aspirational:
+
+- `X-MCP-Client-Dir: <folder>` binds the session to that directory at
+  `initialize`; every relative tool path resolves from it.
+- `X-MCP-Device-Key: dmh_…` identifies the approved device (see below).
+
+### Device handshake — a new client must be approved in the browser
+
+A client that connects with no browser session is **parked**, not rejected.
+Its first tool call answers `428` with a link:
+
+```json
+{"error":{"code":-32001,"message":"Precondition Required: no browser session on this client. Open https://…/connect/approve/65b0… in the browser …",
+ "data":{"need":"device_handshake","approve_url":"https://…/connect/approve/65b0…","expires_at":1796…}}}
+```
+
+The page asks for the API key the way an editor asks for a sign-in (form +
+"use my session" when the browser is already logged in). Approval mints one
+device key for that one client. `tools/list` and `initialize` stay open so the
+client can always discover what to call.
+
+The **lifetime** is the answer to "as long as I don't log out and the cache
+isn't cleared":
+
+- the device key is valid only while the login that approved it exists;
+  `POST /api/auth/logout` revokes every device key of that user, and clearing
+  the browser cache deletes the cookie, so the next request is parked again;
+- `DEVICE_LINK_KEY_TTL_MS` (default 30 days) is a ceiling, not a renewal —
+  the key never outlives the login;
+- `POST /api/connect/revoke` with `{token_prefix}` or `{all:true}` kills keys
+  without logging out; the admin panel sees them in `device_links`.
+
+Three knobs, all in `.env`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DEVICE_LINK_MODE` | `session` | `session` enforces the handshake, `open` disables it |
+| `DEVICE_LINK_TTL_MS` | `1800000` | how long a parked client may wait for approval |
+| `DEVICE_LINK_ALLOW_LOOPBACK_REMOTE` | `false` | let a local editor reuse a remote-origin login (and vice versa) |
+
+### Proxy and SSL — which domain, and does localhost get one?
+
+The gateway itself is **plain HTTP on 127.0.0.1:5050** and always listens on
+loopback only. TLS is terminated by the edge proxy in front of it:
+
+| Piece | Value |
+|---|---|
+| Proxy | Caddy 2.11, config `/etc/caddy/Caddyfile` rendered from `deploy/templates/Caddyfile.template` |
+| Public origin | `MAIN_HOST` + `APP_URL`, today `https://127.0.0.1` (ports 80 → 308 redirect, 443 serving) |
+| Upstream | `reverse_proxy 127.0.0.1:5050`, `flush_interval -1` (SSE safe) |
+| Issuer | Caddy **local** CA (`tls internal`) — a private CA, not a public domain |
+| Trust | root installed as `/usr/local/share/ca-certificates/caddy-local-root.crt`, so `curl https://127.0.0.1/mcp` verifies **without `-k`** |
+
+So: yes, loopback does get real TLS. It is not a public certificate — there is
+no domain to name — it is a local CA whose root is in this machine's trust
+store, with SAN `IP Address:127.0.0.1`. Browsers accept it because the root is
+trusted; a client on *another* machine will not, until it trusts the same root.
+
+Two operational notes found while checking this:
+
+- The leaf is reissued with roughly a 12-hour lifetime by the live config (the
+  8760h `lifetime` in `tls/caddy.json` applies only to `scripts/tls-local.sh`).
+  `systemctl status caddy` after a restart shows if it has not renewed.
+- `MCP_PROXY_URL` used to point at `https://localhost:8444`, a port nothing
+  was listening on; it now points at the live edge, so generated client
+  configs work as written.
+
 ### Does MCP need a token?
 
 Short answer: **no for reading, yes for running.** The server itself starts and

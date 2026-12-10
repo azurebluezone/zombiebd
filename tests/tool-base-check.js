@@ -130,11 +130,53 @@ check("describe reports existence", described.roots.every((r) => typeof r.exists
 check("workspace_root follows the env", described.workspace_root === path.resolve(sharedRoot), described.workspace_root);
 
 // ─── 7. Live gateway ───────────────────────────────────────────────────────
-function rpc(payload, timeoutMs = 20000) {
+// DEVICE_LINK_MODE=session parks a credential-less client, which is correct
+// but would make every check below fail for the wrong reason. When the suite
+// runs without an admin key it performs the same handshake a human does once:
+// park → approve with an API key from .env → reuse the device key.
+let DEVICE_KEY = process.env.MCP_TEST_DEVICE_KEY || "";
+
+async function ensureHandshake() {
+  if (process.env.ADMIN_API_KEY || DEVICE_KEY) return;
+  const parked = await rpc({ jsonrpc: "2.0", id: 900, method: "tools/call", params: { name: "read_file", arguments: { path: "README.md" } } });
+  const data = parked && parked.error && parked.error.data;
+  if (!data || data.need !== "device_handshake") return; // handshake is off
+  let apiKey = "";
+  try {
+    const env = require("fs").readFileSync(require("path").join(__dirname, "..", ".env"), "utf8");
+    const m = env.match(/^\s*ADMIN_API_KEY\s*=\s*(.+)$/m);
+    apiKey = m ? m[1].trim() : "";
+  } catch (_) {}
+  if (!apiKey) {
+    console.log("SKIP handshake: DEVICE_LINK_MODE=session and no ADMIN_API_KEY to approve with");
+    return;
+  }
+  const approved = await rpc(
+    { jsonrpc: "2.0", id: 901, method: "tools/call", params: { name: "x" } },
+    20000,
+    { method: "POST", path: "/api/connect/approve", payload: { link_id: data.link_id, api_key: apiKey } },
+  );
+  if (approved && approved.ok && approved.device_key) DEVICE_KEY = approved.device_key;
+}
+
+function rpc(payload, timeoutMs = 20000, override) {
   return new Promise((resolve) => {
-    const body = JSON.stringify(payload);
+    const body = JSON.stringify(override ? override.payload : payload);
     const req = http.request(
-      { host: HOST, port: PORT, path: "/mcp", method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Content-Length": Buffer.byteLength(body), ...(process.env.ADMIN_API_KEY ? { Authorization: "Bearer " + process.env.ADMIN_API_KEY } : {}) }, timeout: timeoutMs },
+      {
+        host: HOST,
+        port: PORT,
+        path: (override && override.path) || "/mcp",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Content-Length": Buffer.byteLength(override ? JSON.stringify(override.payload) : body),
+          ...(process.env.ADMIN_API_KEY ? { Authorization: "Bearer " + process.env.ADMIN_API_KEY } : {}),
+          ...(DEVICE_KEY ? { "X-MCP-Device-Key": DEVICE_KEY } : {}),
+        },
+        timeout: timeoutMs,
+      },
       (res) => {
         let data = "";
         res.on("data", (c) => (data += c));
@@ -161,6 +203,8 @@ const text = (r) => (r && r.result && r.result.content && r.result.content[0] &&
 
 (async () => {
   console.log("\n[7] live gateway");
+  await ensureHandshake();
+  if (DEVICE_KEY) console.log("      device handshake: approved as " + DEVICE_KEY.slice(0, 12) + "…");
   const list = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   if (!list || !list.result) {
     skipped("tools/list", "gateway not answering on " + PORT);

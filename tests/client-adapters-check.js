@@ -4,7 +4,8 @@
  * tests/client-adapters-check.js — offline proof for client.js.
  *
  * Proves, with no network and no gateway:
- *   1. the proxy URL is the TLS-verified local edge (https://localhost:8444)
+ *   1. the proxy URL is whatever MCP_PROXY_URL says (https by default), and
+ *      every builder inlines it — the edge is not assumed to be 8444
  *   2. all five editors exist, each with a docs URL, identity headers and a
  *      config builder
  *   3. each builder emits the field names that editor documents
@@ -34,10 +35,13 @@ function ok(name) {
 }
 
 assert.ok(
-  client.PROXY_URL.startsWith("https://localhost:8444"),
-  "proxy URL must be the verified local TLS edge",
+  /^https:\/\//.test(client.PROXY_URL),
+  "proxy URL must be an https edge, got " + client.PROXY_URL,
 );
-assert.strictEqual(client.endpoint(), "https://localhost:8444/mcp");
+assert.strictEqual(client.endpoint(), client.PROXY_URL.replace(/\/+$/, "") + "/mcp");
+if (process.env.MCP_PROXY_URL) {
+  assert.strictEqual(client.PROXY_URL, process.env.MCP_PROXY_URL.replace(/\/+$/, ""));
+}
 ok("proxy URL is the TLS-verified edge and builds the /mcp endpoint");
 
 for (const id of IDS) {
@@ -46,7 +50,7 @@ for (const id of IDS) {
   assert.ok(/^https:\/\//.test(entry.docs), id + ": docs URL missing");
   assert.ok(entry.headers["x-mcp-client-name"], id + ": identity header missing");
   assert.ok(
-    String(entry.headers["x-mcp-proxy"]).startsWith("https://localhost:8444"),
+    String(entry.headers["x-mcp-proxy"]).startsWith(client.PROXY_URL),
     id + ": proxy header missing",
   );
   assert.strictEqual(typeof entry.config, "function", id + ": config builder missing");
@@ -55,7 +59,7 @@ ok("five editors expose docs, identity headers and a config builder");
 
 const vs = client.clients.vscode.config();
 assert.strictEqual(vs.servers[client.SERVER_NAME].type, "http");
-assert.strictEqual(vs.servers[client.SERVER_NAME].url, "https://localhost:8444/mcp");
+assert.strictEqual(vs.servers[client.SERVER_NAME].url, client.endpoint());
 assert.ok(vs.servers[client.SERVER_NAME].headers["x-mcp-proxy"]);
 ok("VS Code shape: servers[] type=http url headers");
 
@@ -70,11 +74,11 @@ assert.ok(!("url" in ws.mcpServers[client.SERVER_NAME]));
 ok("Windsurf shape: mcpServers[] serverUrl (url omitted)");
 
 const cu = client.clients.cursor.config();
-assert.strictEqual(cu.mcpServers[client.SERVER_NAME].url, "https://localhost:8444/mcp");
+assert.strictEqual(cu.mcpServers[client.SERVER_NAME].url, client.endpoint());
 ok("Cursor shape: mcpServers[] url headers");
 
 const jb = client.clients.jetbrains.config();
-assert.strictEqual(jb.mcpServers[client.SERVER_NAME].url, "https://localhost:8444/mcp");
+assert.strictEqual(jb.mcpServers[client.SERVER_NAME].url, client.endpoint());
 assert.strictEqual(client.clients.jetbrains.headersSupported, false);
 ok("JetBrains shape: mcpServers[] url and header support marked UNVERIFIED");
 
@@ -88,7 +92,7 @@ assert.strictEqual(pathLike.id, "unknown");
 ok("identify() reuses lib/mcp-identity.js and rejects path-like clients");
 
 const env = fs.readFileSync(path.join(ROOT, ".env"), "utf8");
-assert.ok(/^MCP_PROXY_URL=https:\/\/localhost:8444$/m.test(env), ".env MCP_PROXY_URL");
+assert.ok(/^MCP_PROXY_URL=https:\/\/[^\s]+$/m.test(env), ".env MCP_PROXY_URL");
 assert.ok(!/^(working_dir|sessionVerifyUrl|proxy)=/m.test(env), "malformed keys still present");
 ok(".env has MCP_PROXY_URL and no malformed lowercase keys");
 

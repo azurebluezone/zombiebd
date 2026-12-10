@@ -125,7 +125,16 @@ check("api.js builds the privileged set from the policy", () => {
   const api = read("api.js");
   assert(api.includes('require("./modules/surface-policy.js")'), "api.js must require modules/surface-policy.js");
   assert(api.includes("const PRIVILEGED_MCP_TOOLS = new Set(surfacePolicy.PRIVILEGED_TOOLS);"), "api.js must build PRIVILEGED_MCP_TOOLS from the policy");
-  assert(api.includes("return surfacePolicy.isPrivilegedTool(name);"), "isPrivilegedMcpTool must delegate to the policy");
+  // The decision still lives in the policy; api.js must pass it the CANONICAL
+  // name, or an alias / "<server>__" prefix would launder privilege.
+  assert(
+    api.includes("return surfacePolicy.isPrivilegedTool(canonicalToolName(name));"),
+    "isPrivilegedMcpTool must delegate the canonical name to the policy",
+  );
+  assert(
+    /function canonicalToolName\(name\)[\s\S]{0,400}resolveToolAlias\(name\)/.test(api),
+    "canonicalToolName must resolve aliases before the policy sees the name",
+  );
   assert(api.includes("if (isPrivilegedMcpTool(toolName))"), "mcpGate must use isPrivilegedMcpTool");
   assert(policy.isPrivilegedTool("terminal") && policy.isPrivilegedTool("write_file"), "policy lost a privileged tool");
   assert(!policy.isPrivilegedTool("web_search"), "policy marked a chat tool privileged");
