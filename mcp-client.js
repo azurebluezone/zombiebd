@@ -215,6 +215,32 @@ class MCPClientManager {
   }
 
   // ─── Connect to External MCP Server ────────────────────────
+  /**
+   * Re-run the handshake + tools/list for every already-connected server.
+   *
+   * connectServer() short-circuits when a server is connected, so a server
+   * that answered with a partial tool list while it was still booting (the
+   * universal-adapter case: 10 of 32) would never expose the rest. This is
+   * the explicit refresh path for that window.
+   */
+  async relistConnected() {
+    const out = [];
+    for (const server of this.servers.values()) {
+      if (server.status !== "connected") continue;
+      try {
+        const res = await this._doConnect(server);
+        out.push({
+          name: server.name,
+          ok: !!(res && res.success),
+          tools: server.tools.length,
+        });
+      } catch (e) {
+        out.push({ name: server.name, ok: false, error: e.message, tools: 0 });
+      }
+    }
+    return out;
+  }
+
   async connectServer(name, url, options = {}) {
     if (this.servers.has(name)) {
       const existing = this.servers.get(name);

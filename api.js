@@ -127,6 +127,7 @@ const { classifyDbError } = require("./lib/db-guard.js");
 const adminAuth = require("./lib/admin-auth.js");
 const usersAuth = require("./lib/users-auth.js");
 const fsScope = require("./lib/fs-scope.js");
+const toolPaths = require("./lib/tool-paths.js");
 const missionPrivilege = require("./lib/mission-privilege.js");
 const {
   loadProcessEnv,
@@ -640,23 +641,12 @@ function autoSetupConfig() {
         uds: UDS_PATH,
         ws: mcpWsOrigin,
       },
-      tools: [
-        "read_file",
-        "write_file",
-        "set_working_dir",
-        "get_working_dir",
-        "list_directory",
-        "web_search",
-        "read_ssot",
-        "get_memory",
-        "agent_mission",
-        "agent_single",
-        "terminal",
-        "delete_file",
-        "rename_file",
-        "grep",
-        "glob",
-      ],
+      // Empty on purpose: autoSetupConfig() runs before MCP_TOOLS exists, and
+      // this file is rewritten from the live registry at listen time
+      // (refreshMcpConfigToolList). The old hardcoded 15-tool list was stale
+      // the moment a tool was added and misled every client that read it.
+      tools: [],
+      toolCount: 0,
       timeout: 300000,
     },
     "vscode.json": {
@@ -9756,6 +9746,9 @@ function getEffectiveDir(sessionId) {
 // Auto-detect project root: check OS env vars first (editor/server can set
 // these), then parent dirs for .zombiecoder/ marker.
 const WORKSPACE_ENV_VARS = [
+  // Explicit pin for the gateway-wide MCP directory. Checked first so an
+  // operator never has to rely on marker auto-detection.
+  "MCP_WORKING_DIR",
   "PROJECT_DIR",
   "MISSION_WORKSPACE_ROOT",
   "ZOMBIECODER_WORKSPACE",
@@ -9781,11 +9774,22 @@ if (!workspaceEnvSource) {
   // Walk up from the checkout, not process.cwd(): under the production
   // wrapper the cwd is dist/, which holds a .zombiecoder symlink to the
   // checkout and would otherwise win the scan.
+  // Two markers are valid: `.zombiecoder` is the configured SSOT_DIR and
+  // `.zombie` is where SSOT.md is actually written. Accepting only the first
+  // made detection depend on an empty directory being present.
+  const DIR_MARKERS = [".zombiecoder", ".zombie"];
   let probe = CHECKOUT_ROOT;
   for (let i = 0; i < 10; i++) {
-    if (fs.existsSync(path.join(probe, ".zombiecoder"))) {
+    const marker = DIR_MARKERS.find((m) =>
+      fs.existsSync(path.join(probe, m)),
+    );
+    if (marker) {
       mcpWorkingDir = probe;
-      log("INFO", "MCP_DIR_DETECTED", { dir: probe, source: "parent-scan" });
+      log("INFO", "MCP_DIR_DETECTED", {
+        dir: probe,
+        source: "parent-scan",
+        marker,
+      });
       break;
     }
     const parent = path.dirname(probe);
@@ -10067,14 +10071,26 @@ const MCP_TOOLS = {
       "Search file contents with a regex or plain text pattern inside the MCP working dir (bounded depth). Returns matching file paths + line snippets.",
     params: {
       query: { type: "string", description: "Pattern to search (regex allowed)" },
+      pattern: {
+        type: "string",
+        description: "Alias of 'query' — the adapter and other MCP clients send this name.",
+      },
       include: {
         type: "string",
         description:
           "Optional glob filter, e.g. '**/*.js' or 'src/**' (default: all files)",
       },
+      path: {
+        type: "string",
+        description: "Optional directory to search (default: the working dir).",
+      },
       maxResults: {
         type: "number",
         description: "Optional cap on matches (default 50)",
+      },
+      maxMatches: {
+        type: "number",
+        description: "Alias of 'maxResults'.",
       },
     },
     required: ["query"],
@@ -10084,6 +10100,7 @@ const MCP_TOOLS = {
       "Find files by glob pattern inside the MCP working dir (e.g. '**/*.{js,ts}')",
     params: {
       pattern: { type: "string", description: "Glob pattern (relative to working dir)" },
+      path: { type: "string", description: "Optional directory to search (default: the working dir)." },
     },
     required: ["pattern"],
   },
@@ -10660,7 +10677,47 @@ function isPathSafe(targetPath, workingDir) {
   return fsScope.within(targetPath, roots);
 }
 
+// ONE TOOL BASE — name resolution.
+// A client that cached "<server>__<tool>" (or the bare name) must never get
+// "Tool not found" just because the catalogue spells it the other way. Resolve
+// the requested name against the single registry: exact, then strip a known
+// server prefix, then add the prefix of the server that owns the bare name.
+function resolveToolAlias(tool) {
+  const name = String(tool || "").trim();
+  if (!name) return name;
+  if (MCP_TOOLS[name]) return name;
+  if (EXTERNAL_TOOLS.has(name)) return name;
+
+  const servers = new Set(externalMcp.getAllTools().map((t) => t.serverName));
+  const idx = name.indexOf("__");
+  if (idx > 0) {
+    const head = name.slice(0, idx);
+    const rest = name.slice(idx + 2);
+    if (servers.has(head) || rest.includes("__")) {
+      // "<server>__x" or a nested "a__b__c": prefer the deepest tool name.
+      if (MCP_TOOLS[rest]) return rest;
+      const tail = rest.slice(rest.lastIndexOf("__") + 2);
+      if (MCP_TOOLS[tail]) return tail;
+      return name;
+    }
+    // Unknown prefix (a stale config, a renamed server): the remainder is
+    // still a real root tool, so serve it instead of "Tool not found".
+    if (MCP_TOOLS[rest]) return rest;
+    const tail = rest.slice(rest.lastIndexOf("__") + 2);
+    if (MCP_TOOLS[tail]) return tail;
+    return name;
+  }
+
+  for (const t of externalMcp.getAllTools()) {
+    if (t.name === name && t.fullName && MCP_TOOLS[t.fullName]) {
+      return t.fullName;
+    }
+  }
+  return name;
+}
+
 async function executeMcpTool(tool, args, ctx) {
+  tool = resolveToolAlias(tool);
   const id = nextMcpId++;
   // Per-session workspace: the agent tool loop passes the session's dir. A
   // direct MCP/UDS/WS tool call can pass `session_id` in its args instead, so
@@ -10754,8 +10811,18 @@ async function executeMcpTool(tool, args, ctx) {
   if (tool.includes("__")) {
     const parsed = externalMcp.parseToolName(tool);
     if (parsed) {
-      const extResult = await externalMcp.call(parsed.server, parsed.tool, args);
-      if (extResult) return extResult;
+      try {
+        const extResult = await externalMcp.call(parsed.server, parsed.tool, args);
+        if (extResult) return extResult;
+      } catch (e) {
+        // A stale "<server>__" prefix must not dead-end the call: fall through
+        // to the built-in switch, which resolves the bare tool name.
+        log("WARN", "EXTERNAL_TOOL_PREFIX_MISS", {
+          tool,
+          server: parsed.server,
+          error: e && e.message ? e.message : String(e),
+        });
+      }
     }
   }
 
@@ -10771,10 +10838,11 @@ async function executeMcpTool(tool, args, ctx) {
       };
     }
     case "read_file": {
-      const readPath = expandHome(args.path || ".");
-      const p = path.isAbsolute(readPath)
-        ? path.resolve(readPath)
-        : path.resolve(workDir, readPath);
+      // One resolution for every surface: the caller's working dir first, then
+      // the shared root list (lib/tool-paths.js). A relative path that exists
+      // under another configured root is found instead of reported missing.
+      const readResolved = toolPaths.resolveInput(args.path || ".", workDir);
+      const p = readResolved.path;
       if (outsideSession(p)) {
         return {
           content: [
@@ -10800,19 +10868,39 @@ async function executeMcpTool(tool, args, ctx) {
           ],
         };
       }
-      if (!fs.existsSync(p))
-        return { content: [{ type: "text", text: "File not found: " + p }] };
+      if (!fs.existsSync(p)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "File not found: " +
+                p +
+                "\nSearched: " +
+                readResolved.tried.join(", "),
+            },
+          ],
+        };
+      }
       const stat = fs.statSync(p);
       if (!stat.isFile())
         return { content: [{ type: "text", text: "Not a file: " + p }] };
       const content = fs.readFileSync(p, "utf8");
+      // Say which root won when the working dir did not have it, so a caller
+      // can tell a fallback hit from an exact hit.
+      if (readResolved.fallback && readResolved.base) {
+        log("INFO", "TOOL_PATH_FALLBACK", {
+          tool: "read_file",
+          workDir,
+          resolved: p,
+          root: readResolved.base,
+        });
+      }
       return { content: [{ type: "text", text: content.slice(0, 100000) }] };
     }
     case "write_file": {
-      const writePath = expandHome(args.path || "");
-      const p = path.isAbsolute(writePath)
-        ? path.resolve(writePath)
-        : path.resolve(workDir, writePath);
+      // Same resolver as read_file/list_directory (lib/tool-paths.js).
+      const p = toolPaths.resolveInput(args.path || "", workDir).path;
       if (outsideSession(p)) {
         return {
           content: [
@@ -10908,10 +10996,7 @@ async function executeMcpTool(tool, args, ctx) {
       });
     }
     case "delete_file": {
-      const deletePath = expandHome(args.path || "");
-      const p = path.isAbsolute(deletePath)
-        ? path.resolve(deletePath)
-        : path.resolve(workDir, deletePath);
+      const p = toolPaths.resolveInput(args.path || "", workDir).path;
       if (outsideSession(p)) {
         return {
           content: [
@@ -10943,14 +11028,8 @@ async function executeMcpTool(tool, args, ctx) {
       };
     }
     case "rename_file": {
-      const fromRaw = expandHome(args.from || "");
-      const toRaw = expandHome(args.to || "");
-      const fromP = path.isAbsolute(fromRaw)
-        ? path.resolve(fromRaw)
-        : path.resolve(workDir, fromRaw);
-      const toP = path.isAbsolute(toRaw)
-        ? path.resolve(toRaw)
-        : path.resolve(workDir, toRaw);
+      const fromP = toolPaths.resolveInput(args.from || "", workDir).path;
+      const toP = toolPaths.resolveInput(args.to || "", workDir).path;
       if (outsideSession(fromP) || outsideSession(toP)) {
         return {
           content: [
@@ -10976,10 +11055,24 @@ async function executeMcpTool(tool, args, ctx) {
       return { content: [{ type: "text", text: "Renamed/moved: " + fromP + " -> " + toP }] };
     }
     case "grep": {
-      const query = args.query || "";
-      if (!query) return { content: [{ type: "text", text: "Empty query" }] };
-      const base = workDir || ".";
-      const maxResults = Math.min(parseInt(args.maxResults, 10) || 50, 200);
+      // One tool, one argument vocabulary: callers send query OR pattern.
+      const query = args.query || args.pattern || "";
+      if (!query)
+        return {
+          content: [
+            { type: "text", text: "Empty query: pass 'query' (or 'pattern')." },
+          ],
+        };
+      // Optional explicit root, resolved against the shared base. Without it
+      // the call keeps its old behaviour (the caller's working dir).
+      const base =
+        args.path || args.dir
+          ? toolPaths.resolveInput(args.path || args.dir, workDir).path
+          : workDir || ".";
+      const maxResults = Math.min(
+        parseInt(args.maxResults || args.maxMatches, 10) || 50,
+        200,
+      );
       let re;
       try {
         re = new RegExp(query, "i");
@@ -10998,6 +11091,12 @@ async function executeMcpTool(tool, args, ctx) {
           const full = path.join(dir, e.name);
           if (e.isDirectory()) walk(full, depth + 1);
           else if (e.isFile()) {
+            // 'include' (gateway) and 'glob' (adapter) mean the same filter.
+            const only = args.include || args.glob || "";
+            if (only) {
+              const rel = path.relative(base, full);
+              if (!matchGlob(rel, only) && !matchGlob(e.name, only)) continue;
+            }
             try {
               const content = fs.readFileSync(full, "utf8");
               for (const line of content.split("\n")) {
@@ -11024,10 +11123,10 @@ async function executeMcpTool(tool, args, ctx) {
     }
     case "glob": {
       const pattern = args.pattern || "";
-      const base = workDir || ".";
-      const fullPattern = path.isAbsolute(pattern)
-        ? pattern
-        : path.join(base, pattern);
+      const base =
+        args.path || args.dir
+          ? toolPaths.resolveInput(args.path || args.dir, workDir).path
+          : workDir || ".";
       const matches = [];
       const walk = (dir, depth) => {
         if (depth > 8) return;
@@ -11381,10 +11480,10 @@ async function executeMcpTool(tool, args, ctx) {
       };
     }
     case "list_directory": {
-      const listPath = args.path || ".";
-      const p = path.isAbsolute(listPath)
-        ? path.resolve(listPath)
-        : path.resolve(workDir, listPath);
+      // Same resolver as read_file: the listing a caller sees must not depend
+      // on which surface served it.
+      const listResolved = toolPaths.resolveInput(args.path || ".", workDir);
+      const p = listResolved.path;
       if (outsideSession(p)) {
         return {
           content: [
@@ -11412,7 +11511,16 @@ async function executeMcpTool(tool, args, ctx) {
       }
       if (!fs.existsSync(p))
         return {
-          content: [{ type: "text", text: "Directory not found: " + p }],
+          content: [
+            {
+              type: "text",
+              text:
+                "Directory not found: " +
+                p +
+                "\nSearched: " +
+                listResolved.tried.join(", "),
+            },
+          ],
         };
       const items = fs.readdirSync(p);
       const listing = items.map((name) => {
@@ -11440,10 +11548,8 @@ async function executeMcpTool(tool, args, ctx) {
         !target.startsWith("https://") &&
         !target.startsWith("file://")
       ) {
-        // Treat as file path — resolve it
-        const filePath = path.isAbsolute(target)
-          ? path.resolve(target)
-          : path.resolve(mcpWorkingDir, target);
+        // Treat as file path — resolve it through the shared roots.
+        const filePath = toolPaths.resolveInput(target, mcpWorkingDir).path;
         if (fs.existsSync(filePath)) {
           target = "file://" + filePath;
         }
@@ -11597,7 +11703,7 @@ async function executeMcpTool(tool, args, ctx) {
       const cmd = (args && args.command) ? String(args.command) : "";
       if (!cmd.trim()) return { content: [{ type: "text", text: "Empty command" }] };
       const cwd = (args && args.cwd)
-        ? (path.isAbsolute(args.cwd) ? path.resolve(args.cwd) : path.resolve(workDir || ".", args.cwd))
+        ? toolPaths.resolveInput(args.cwd, workDir || ".").path
         : (workDir || ".");
       if (outsideSession(cwd)) {
         return {
@@ -11710,6 +11816,9 @@ async function executeMcpTool(tool, args, ctx) {
         node: process.version,
         cwd: process.cwd(),
         mcpWorkingDir: mcpWorkingDir,
+        // The published path list: every root a tool may resolve against.
+        // Same list the adapter sandbox uses (lib/tool-paths.js).
+        paths: toolPaths.describe(),
         uptime_sec: Math.round(process.uptime()),
         memory_mb: Math.round(osMod.totalmem() / 1048576),
         envKeys: Object.keys(process.env).sort().filter((k) => !/KEY|SECRET|PASSWORD|TOKEN|AUTH/i.test(k)),
@@ -11973,6 +12082,66 @@ function touchClientRegistry(req) {
   }
 }
 
+// ─── External-MCP readiness gate ─────────────────────────────
+// External servers ("external mcp/") connect asynchronously AFTER listen().
+// Before this gate a client that listed tools during boot received only the
+// built-ins (29 of 101) and cached a partial catalog. tools/list now waits,
+// bounded by MCP_READY_TIMEOUT_MS, for the external registry to settle.
+let externalMcpSettled = false;
+let externalMcpWaiters = [];
+
+function markExternalMcpSettled() {
+  if (externalMcpSettled) return;
+  externalMcpSettled = true;
+  const waiting = externalMcpWaiters;
+  externalMcpWaiters = [];
+  for (const wake of waiting) {
+    try {
+      wake();
+    } catch (_) {
+      /* a broken waiter must never break boot */
+    }
+  }
+}
+
+function waitForExternalMcp(timeoutMs) {
+  if (externalMcpSettled) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      resolve(value);
+    };
+    externalMcpWaiters.push(() => finish(true));
+    const ms =
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000;
+    const timer = setTimeout(() => finish(false), ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+}
+
+// Keep the generated MCP client config honest. `.missionbarisal/mcp-config.json`
+// shipped a hand-written 15-tool list; the live registry is the only truth.
+function refreshMcpConfigToolList() {
+  try {
+    const tools = Object.keys(MCP_TOOLS).filter((name) => toolEnabled(name));
+    const file = path.join(_MISSION_BARISAL_DIR, "mcp-config.json");
+    const existing = readJSONSafe(file, null);
+    if (!existing) return 0;
+    writeJSONSafe(file, {
+      ...existing,
+      tools,
+      toolCount: tools.length,
+      lastUpdated: new Date().toISOString(),
+    });
+    return tools.length;
+  } catch (e) {
+    log("WARN", "MCP_CONFIG_TOOLS_REFRESH_FAIL", { error: e.message });
+    return 0;
+  }
+}
+
 function handleMCP(req, res) {
   const startTime = Date.now();
   touchClientRegistry(req);
@@ -11993,7 +12162,7 @@ function handleMCP(req, res) {
     clientDirFromHeader = "";
   }
 
-  readBody(req).then((body) => {
+  readBody(req).then(async (body) => {
     let message;
     try {
       message = JSON.parse(body);
@@ -12488,6 +12657,15 @@ function handleMCP(req, res) {
     }
 
     if (method === "tools/list") {
+      // The catalogue must be complete, not "whatever connected so far": a
+      // client that lists at boot used to receive 29 of 101 tools and cache
+      // that partial list for the whole session.
+      let waitedForExternal = true;
+      if (!externalMcpSettled) {
+        waitedForExternal = await waitForExternalMcp(
+          Number(process.env.MCP_READY_TIMEOUT_MS || 30000),
+        );
+      }
       const tools = Object.entries(MCP_TOOLS)
         .filter(([name]) => toolEnabled(name)) // respect admin on/off
         .map(([name, def]) => ({
@@ -12499,14 +12677,42 @@ function handleMCP(req, res) {
             required: def.required,
           },
         }));
-      log("INFO", "MCP_TOOLS_LIST", { count: tools.length, ...requestActor(req) });
+      const toolNames = tools.map((t) => t.name);
+      const actor = requestActor(req);
+      log("INFO", "MCP_TOOLS_LIST", {
+        count: tools.length,
+        external_ready: externalMcpSettled,
+        waited: waitedForExternal,
+        ...actor,
+      });
       mcpLedger.record(MODELS_DB, mcpConnectionRow(req, {
         method: "tools/list",
         handshake_status: "tools_listed",
         tools_count: tools.length,
-        tools_list: JSON.stringify(tools.map((t) => t.name)),
+        tools_list: JSON.stringify(toolNames),
       }));
-      jsonResponse(res, 200, { jsonrpc: "2.0", id, result: { tools } });
+      // Tools are also published as headers so an editor/transport can see the
+      // catalogue without parsing the body (and so a proxy can prove what it
+      // forwarded). The name list is capped to stay under common 8 KiB limits.
+      const HEADER_LIST_MAX = 6000;
+      const joined = toolNames.join(",");
+      const headerTools =
+        joined.length > HEADER_LIST_MAX
+          ? joined.slice(0, HEADER_LIST_MAX)
+          : joined;
+      const toolHeaders = {
+        "X-MCP-Tools-Count": String(tools.length),
+        "X-MCP-Tools": headerTools,
+        "X-MCP-Tools-Truncated": joined.length > HEADER_LIST_MAX ? "1" : "0",
+        "X-MCP-Tools-Ready": externalMcpSettled ? "1" : "0",
+      };
+      if (actor && actor.agent) toolHeaders["X-MCP-Agent"] = actor.agent;
+      jsonResponse(
+        res,
+        200,
+        { jsonrpc: "2.0", id, result: { tools } },
+        toolHeaders,
+      );
       log("INFO", "REQUEST", {
         method: "POST",
         url: "/mcp",
@@ -13420,12 +13626,18 @@ function getCorsOrigin(reqOrigin) {
   return isOriginAllowed(reqOrigin) ? reqOrigin : "";
 }
 
-function jsonResponse(res, status, data) {
+function jsonResponse(res, status, data, extraHeaders) {
   const body = JSON.stringify(data);
-  res.writeHead(status, {
+  const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(body),
-  });
+  };
+  // Extra headers are opt-in and additive: every existing 3-arg caller keeps
+  // the exact response it had before.
+  if (extraHeaders && typeof extraHeaders === "object") {
+    Object.assign(headers, extraHeaders);
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -21001,6 +21213,14 @@ async function init() {
     console.log("[SSOT] .zombiecoder/SSOT.md auto-generate hobe!\n");
   });
 
+  // Publish the built-in catalogue now: the MCP client config must never be
+  // the stale hand-written list, even when an external server never lands
+  // (the refresh after EXTERNAL_MCP_STARTUP then adds the external tools).
+  log("INFO", "MCP_CONFIG_TOOLS_SYNCED", {
+    tools: refreshMcpConfigToolList(),
+    phase: "builtin",
+  });
+
   // PHASE D: outbound MCP client — discover remote servers
   // (non-blocking, fires after listen so startup is never delayed).
   syncAllRemoteMCPs()
@@ -21017,7 +21237,19 @@ async function init() {
   // of NEWLY added tools. Extracted so the watchdog below can run it again.
   const registerExternalTools = () => {
     let added = 0;
-    for (const t of externalMcp.getAllTools()) {
+    // A server that aggregates other MCPs re-exports their tools under their
+    // own prefix ("ocr__ocr_image" from universal-adapter). Those are already
+    // registered from the source server; prefixing again would create
+    // "universal-adapter__ocr__ocr_image". Skip only a prefix that really is
+    // one of the known servers, so a native "a__b" tool is still kept.
+    // One scan per pass: getAllTools() rebuilds the list on every call.
+    const externalTools = externalMcp.getAllTools();
+    const knownServers = new Set(externalTools.map((t) => t.serverName));
+    for (const t of externalTools) {
+      const head = String(t.name || "").split("__")[0];
+      if (String(t.name || "").includes("__") && knownServers.has(head)) {
+        continue; // re-exported nested tool, not a native one
+      }
       if (MCP_TOOLS[t.fullName]) continue;
       MCP_TOOLS[t.fullName] = {
         description: "[external:" + t.serverName + "] " + (t.description || t.name),
@@ -21028,31 +21260,96 @@ async function init() {
     }
     return added;
   };
-  let extMcpRetried = false;
+  // A deferred server (one that cannot answer until the gateway is serving)
+  // lands after the catalogue was already published. Register its tools and
+  // republish the MCP client config so the next tools/list is complete.
+  externalMcp.setOnToolsChanged((reason) => {
+    const lateAdded = registerExternalTools();
+    const published = refreshMcpConfigToolList();
+    log("INFO", "EXTERNAL_MCP_LATE_TOOLS", {
+      server: reason,
+      added: lateAdded,
+      registry: Object.keys(MCP_TOOLS).length,
+      config_tools: published,
+    });
+  });
+  // Settle = release every waiting tools/list AND publish the catalogue.
+  const settleExternalMcp = (phase) => {
+    markExternalMcpSettled();
+    const published = refreshMcpConfigToolList();
+    log("INFO", "MCP_CONFIG_TOOLS_SYNCED", {
+      tools: published,
+      phase: phase || "external",
+    });
+  };
   externalMcp
     .loadAll()
     .then((results) => {
       const added = registerExternalTools();
-      log("INFO", "EXTERNAL_MCP_STARTUP", { servers: results.length, tools: added });
-      // WATCHDOG — evidence: the 21:57:41 boot logged {"tools":0} (connect
-      // race: local MCPs still booting) and 10 tools stayed dead until a manual
-      // restart. If the first pass added nothing, retry ONCE after 5s.
-      if (added === 0 && !extMcpRetried) {
-        extMcpRetried = true;
+      log("INFO", "EXTERNAL_MCP_STARTUP", {
+        servers: results.length,
+        tools: added,
+        registry: Object.keys(MCP_TOOLS).length,
+      });
+      // A local MCP that is still booting answers the first connect with a
+      // partial tool list (measured: universal-adapter reports 10 of its 32
+      // native tools until its own children are up). Re-list on a timer until
+      // the registry stops growing, then settle. The first pass is always
+      // retried at least once and the whole window is bounded, so a wedged
+      // server can never stall tools/list forever.
+      //
+      // relistAll(), not loadAll(): loadAll() short-circuits for a server that
+      // already answered, so the catalogue would stay truncated for the whole
+      // process lifetime.
+      const tickMs = Math.max(500, Number(process.env.MCP_TOPUP_INTERVAL_MS || 2000));
+      const minMs = Math.max(0, Number(process.env.MCP_TOPUP_MIN_MS || 3000));
+      const maxMs = Math.max(minMs, Number(process.env.MCP_TOPUP_MAX_MS || 8000));
+      const startedAt = Date.now();
+      let lastSize = Object.keys(MCP_TOOLS).length;
+      let stablePasses = 0;
+      let passes = 0;
+      const topUpPass = () => {
         setTimeout(() => {
           externalMcp
-            .loadAll()
+            .relistAll()
             .then((r2) => {
-              const n = registerExternalTools();
-              log("INFO", "EXTERNAL_MCP_STARTUP_RETRY", { servers: r2.length, tools: n });
+              const topUp = registerExternalTools();
+              const size = Object.keys(MCP_TOOLS).length;
+              passes += 1;
+              stablePasses = size === lastSize ? stablePasses + 1 : 0;
+              lastSize = size;
+              const elapsed = Date.now() - startedAt;
+              log("INFO", "EXTERNAL_MCP_TOPUP", {
+                passes,
+                servers: r2.length,
+                tools: topUp,
+                registry: size,
+                stable: stablePasses,
+                elapsed,
+              });
+              // Settle once the catalogue held still for one full interval
+              // after the minimum window, or when the hard cap is reached.
+              const stable =
+                elapsed >= minMs && stablePasses >= 1;
+              if (stable || elapsed >= maxMs) {
+                settleExternalMcp(topUp > 0 ? "topup" : "external");
+                return;
+              }
+              topUpPass();
             })
-            .catch((e2) =>
-              log("WARN", "EXTERNAL_MCP_RETRY_FAIL", { error: e2.message }),
-            );
-        }, 5000);
-      }
+            .catch((e2) => {
+              log("WARN", "EXTERNAL_MCP_TOPUP_FAIL", { error: e2.message });
+              settleExternalMcp("external");
+            });
+        }, tickMs);
+      };
+      topUpPass();
     })
-    .catch((e) => log("WARN", "EXTERNAL_MCP_STARTUP_FAIL", { error: e.message }));
+    .catch((e) => {
+      log("WARN", "EXTERNAL_MCP_STARTUP_FAIL", { error: e.message });
+      // Never strand a tools/list waiter on a failed startup.
+      settleExternalMcp("failed");
+    });
 }
 
 // 

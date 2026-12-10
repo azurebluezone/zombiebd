@@ -142,22 +142,32 @@ class RpcError extends Error {
 
 // ─── Helper: sandboxed path resolution ───────────────────────────────────────
 // The adapter exposes a limited root so a connected client cannot read the
-// whole filesystem by accident.
-//
-// Defaults to THIS directory, not process.cwd(): start.js spawns the adapter
-// with the project root as cwd, which would silently widen the sandbox from
-// universal-adapter/ to the whole project tree.
+// whole filesystem by accident — but the ROOT LIST MUST BE THE SAME ONE the
+// gateway uses. It used to default to `__dirname` (universal-adapter/), so a
+// path the gateway accepted was rejected here as "path outside allowed roots":
+// one tool base with two different answers. lib/tool-paths.js is now that one
+// answer; ADAPTER_ROOTS still overrides it for a deliberately narrower box.
 
-const ROOTS = (process.env.ADAPTER_ROOTS || __dirname)
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean)
-  .map((p) => path.resolve(p));
+const toolPaths = require("../lib/tool-paths");
 
-function resolveInside(argPath) {
-  const raw = typeof argPath === "string" ? argPath : "";
-  if (!raw) throw new RpcError(RPC.INVALID_PARAMS, "path is required");
-  const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(ROOTS[0], raw);
+const ROOTS = (() => {
+  const explicit = toolPaths.envList("ADAPTER_ROOTS");
+  const list = explicit.length ? explicit : toolPaths.roots();
+  const resolved = list
+    .map((p) => path.resolve(p))
+    .filter((p) => p !== path.sep && p !== path.parse(p).root);
+  const unique = Array.from(new Set(resolved));
+  // Never end up with an empty sandbox: fall back to the project root.
+  return unique.length ? unique : [toolPaths.REPO_ROOT];
+})();
+
+// "upstream" (root tools everywhere), "local" (adapter sandbox only), or ""
+// for the default split: stdio → upstream, network transports → local.
+const TOOL_SOURCE = String(process.env.ADAPTER_TOOL_SOURCE || "")
+  .trim()
+  .toLowerCase();
+
+function assertInside(abs) {
   const ok = ROOTS.some((root) => abs === root || abs.startsWith(root + path.sep));
   if (!ok) {
     throw new RpcError(
@@ -167,6 +177,25 @@ function resolveInside(argPath) {
     );
   }
   return abs;
+}
+
+function resolveInside(argPath) {
+  const raw = typeof argPath === "string" ? argPath : "";
+  if (!raw) throw new RpcError(RPC.INVALID_PARAMS, "path is required");
+  if (path.isAbsolute(raw)) return assertInside(path.resolve(raw));
+  // Relative paths follow the same precedence as the gateway's
+  // lib/tool-paths.resolveInput(): the first root that actually has the file
+  // wins. Rooting everything at ROOTS[0] made a path that the gateway found
+  // come back "File not found" here.
+  for (const root of ROOTS) {
+    const candidate = path.resolve(root, raw);
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch (_) {
+      /* unreadable root, try the next */
+    }
+  }
+  return assertInside(path.resolve(ROOTS[0], raw));
 }
 
 // ─── Tools ───────────────────────────────────────────────────────────────────
@@ -304,9 +333,11 @@ define({
   schema: {
     pattern: { type: "string", description: "Glob pattern, e.g. 'app/**/*.php'. * and ? are supported; everything else is literal." },
     limit: { type: "number", description: "Stop after this many matches. Default 300." },
+    path: { type: "string", description: "Directory to search in. Default: the shared workspace root." },
   },
   required: ["pattern"],
-  handler({ pattern = "*", limit = 300 } = {}) {
+  handler({ pattern = "*", limit = 300, path: baseArg, dir } = {}) {
+    const base = baseArg || dir ? resolveInside(baseArg || dir) : ROOTS[0];
     const rx = new RegExp(
       "^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$",
     );
@@ -323,15 +354,15 @@ define({
         if (hits.length >= limit) return;
         if (item.name.startsWith(".") || item.name === "node_modules" || item.name === ".git") continue;
         const full = path.join(dir, item.name);
-        const rel = path.relative(ROOTS[0], full);
+        const rel = path.relative(base, full);
         if (rx.test(item.name) || rx.test(rel)) {
           hits.push({ path: rel, type: item.isDirectory() ? "dir" : "file" });
         }
         if (item.isDirectory()) walk(full, depth + 1);
       }
     };
-    walk(ROOTS[0], 0);
-    return { pattern, count: hits.length, matches: hits };
+    walk(base, 0);
+    return { pattern, base, count: hits.length, matches: hits };
   },
 });
 
@@ -342,10 +373,12 @@ define({
     pattern: { type: "string", description: "Regular expression to search for (case-insensitive)." },
     glob: { type: "string", description: "Only search files whose name matches this glob. Default '*'." },
     maxMatches: { type: "number", description: "Stop after this many matches. Default 200." },
+    path: { type: "string", description: "Directory to search in. Default: the shared workspace root." },
   },
   required: ["pattern"],
-  handler({ pattern, glob = "*", maxMatches = 200 } = {}) {
+  handler({ pattern, glob = "*", maxMatches = 200, path: baseArg, dir } = {}) {
     if (!pattern) throw new RpcError(RPC.INVALID_PARAMS, "pattern is required");
+    const base = baseArg || dir ? resolveInside(baseArg || dir) : ROOTS[0];
     const rx = new RegExp(pattern, "i");
     const nameRx = new RegExp(
       "^" + glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$",
@@ -380,13 +413,13 @@ define({
         for (let i = 0; i < lines.length; i++) {
           if (matches.length >= maxMatches) break;
           if (rx.test(lines[i])) {
-            matches.push({ path: path.relative(ROOTS[0], full), line: i + 1, text: lines[i].trim().slice(0, 300) });
+            matches.push({ path: path.relative(base, full), line: i + 1, text: lines[i].trim().slice(0, 300) });
           }
         }
       }
     };
-    walk(ROOTS[0], 0);
-    return { pattern, count: matches.length, matches };
+    walk(base, 0);
+    return { pattern, base, count: matches.length, matches };
   },
 });
 
@@ -462,6 +495,102 @@ function handleRpc(msg, ctx) {
   }
   const p = msg.params || {};
 
+  // ── ONE TOOL BASE ─────────────────────────────────────────────────────────
+  // The gateway (api.js) owns the root implementations. A local stdio client
+  // must get exactly those, otherwise the same call answers differently
+  // depending on which door it came through — the adapter's own read_file was
+  // rooted in universal-adapter/ and rejected paths the gateway accepted.
+  //
+  // Default policy: stdio (the editor's local child) is served by the upstream
+  // root tools; the network transports keep the sandboxed local copies because
+  // the HTTPS listener binds 0.0.0.0. ADAPTER_TOOL_SOURCE=upstream|local
+  // forces one policy everywhere.
+  const preferUpstream = (() => {
+    if (TOOL_SOURCE === "upstream") return true;
+    if (TOOL_SOURCE === "local") return false;
+    return Boolean(ctx && ctx.transport === "stdio");
+  })();
+
+  /** A name the local registry can run, accepting "<server>__name" input. */
+  const localToolName = (name) => {
+    const candidates = [name];
+    const idx = name.indexOf("__");
+    if (idx > 0) candidates.push(name.slice(idx + 2));
+    for (const candidate of candidates) {
+      if (HANDLERS[candidate] && STATS[candidate]) return candidate;
+    }
+    return null;
+  };
+
+  /** A name the upstream gateway serves, accepting "<server>__name" input. */
+  const upstreamToolName = (name) => {
+    const candidates = [name];
+    const idx = name.indexOf("__");
+    if (idx > 0) candidates.push(name.slice(idx + 2));
+    for (const candidate of candidates) {
+      if (mainSync.has(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const runLocal = (name, args) => {
+    if (!STATS[name].enabled) {
+      return fail(RPC.METHOD_NOT_FOUND, `tool disabled: ${name}`);
+    }
+    STATS[name].calls++;
+    const t0 = Date.now();
+    try {
+      const value = HANDLERS[name].handler(args || {});
+      zclog.info("registry", "TOOL_CALL_OK", {
+        tool: name,
+        source: "local",
+        ms: Date.now() - t0,
+      });
+      return reply({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
+    } catch (err) {
+      STATS[name].errors++;
+      zclog.fail("registry", "TOOL_CALL_FAIL", {
+        tool: name,
+        source: "local",
+        ms: Date.now() - t0,
+        error: err.message || String(err),
+      });
+      if (err instanceof RpcError) return fail(err.code, err.message, err.data);
+      return fail(RPC.INTERNAL_ERROR, err.message || String(err));
+    }
+  };
+
+  const forwardUpstream = (name, args) => {
+    const t0 = Date.now();
+    // Walk the editor identity the adapter captured, not its own name, so the
+    // gateway row can say client=JetBrains proxy=main-sync. The workspace
+    // travels with the call so the gateway resolves the editor's folder, not
+    // the adapter's own cwd.
+    const editor = resolveEditor(msg, ctx);
+    const workspace = resolveWorkspace(msg, ctx) || lastWorkspace;
+    return mainSync.call(name, args || {}, editor, workspace).then(
+      (result) => {
+        zclog.info("registry", "TOOL_CALL_OK", {
+          tool: name,
+          source: "upstream",
+          client: editor.client,
+          client_source: editor.client_source,
+          ms: Date.now() - t0,
+        });
+        return reply(result || {});
+      },
+      (err) => {
+        zclog.fail("registry", "TOOL_CALL_FAIL", {
+          tool: name,
+          source: "upstream",
+          ms: Date.now() - t0,
+          error: err.message || String(err),
+        });
+        return fail(RPC.INTERNAL_ERROR, `main server: ${err.message || String(err)}`);
+      },
+    );
+  };
+
   switch (msg.method) {
     case "initialize": {
       // The real editor identifies itself here. Log it before replying so an
@@ -515,86 +644,67 @@ function handleRpc(msg, ctx) {
         .map(descriptor);
 
       return mainSync.ensureSynced().then(() => {
-        // Collision policy: the local sandboxed implementation wins. The main
-        // server's read_file/write_file/grep/... are unrestricted, and the
-        // HTTPS transport binds 0.0.0.0, so those must never shadow ours.
         const remote = mainSync
           .list()
-          .filter((t) => t && t.name && !HANDLERS[t.name])
+          .filter((t) => t && t.name)
           .map((t) => ({
             name: t.name,
             description: t.description || "",
             inputSchema: t.inputSchema || { type: "object", properties: {} },
           }));
-        return reply({ tools: local.concat(remote) });
+        // Same collision answer as tools/call: upstream first when this
+        // caller is served by the root tools, local copy only when upstream
+        // does not have the name (or the sandboxed transport is in charge).
+        const remoteNames = new Set(remote.map((t) => t.name));
+        const localOnly = local.filter((t) => !remoteNames.has(t.name));
+        return reply({
+          tools: preferUpstream ? remote.concat(localOnly) : local.concat(
+            remote.filter((t) => !HANDLERS[t.name]),
+          ),
+        });
       });
     }
 
     case "tools/call": {
-      const name = p.name;
-      if (!name) return fail(RPC.METHOD_NOT_FOUND, "tool name is required");
+      const requested = p.name;
+      if (!requested) return fail(RPC.METHOD_NOT_FOUND, "tool name is required");
 
-      if (HANDLERS[name]) {
-        if (!STATS[name].enabled) {
-          return fail(RPC.METHOD_NOT_FOUND, `tool disabled: ${name}`);
-        }
-        STATS[name].calls++;
-        const t0 = Date.now();
-        try {
-          const value = HANDLERS[name].handler(p.arguments || {});
-          zclog.info("registry", "TOOL_CALL_OK", {
-            tool: name,
-            source: "local",
-            ms: Date.now() - t0,
+      const localName = localToolName(requested);
+
+      // Upstream-first: one answer for every door.
+      if (preferUpstream) {
+        return mainSync.ensureSynced().then(() => {
+          const upstream = upstreamToolName(requested);
+          if (!upstream) {
+            if (localName) return runLocal(localName, p.arguments);
+            zclog.warn("registry", "TOOL_CALL_UNKNOWN", { tool: requested });
+            return fail(RPC.METHOD_NOT_FOUND, `unknown tool: ${requested}`);
+          }
+          return forwardUpstream(upstream, p.arguments).then((out) => {
+            // A transport-level failure must not hide a working local tool.
+            if (out && out.error && localName) {
+              zclog.warn("registry", "TOOL_CALL_FALLBACK_LOCAL", {
+                tool: requested,
+                upstream: upstream,
+                error: out.error.message,
+              });
+              return runLocal(localName, p.arguments);
+            }
+            return out;
           });
-          return reply({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
-        } catch (err) {
-          STATS[name].errors++;
-          zclog.fail("registry", "TOOL_CALL_FAIL", {
-            tool: name,
-            source: "local",
-            ms: Date.now() - t0,
-            error: err.message || String(err),
-          });
-          if (err instanceof RpcError) return fail(err.code, err.message, err.data);
-          return fail(RPC.INTERNAL_ERROR, err.message || String(err));
-        }
+        });
       }
+
+      if (localName) return runLocal(localName, p.arguments);
 
       // Not ours → forward it upstream, then answer with the upstream reply.
       return mainSync.ensureSynced().then(() => {
-        if (!mainSync.has(name)) {
-          zclog.warn("registry", "TOOL_CALL_UNKNOWN", { tool: name });
-          return fail(RPC.METHOD_NOT_FOUND, `unknown tool: ${name}`);
+        const upstream = upstreamToolName(requested);
+        if (!upstream) {
+          zclog.warn("registry", "TOOL_CALL_UNKNOWN", { tool: requested });
+          return fail(RPC.METHOD_NOT_FOUND, `unknown tool: ${requested}`);
         }
-        const t0 = Date.now();
-        // Walk the editor identity the adapter captured, not its own name, so
-        // the gateway row can say client=JetBrains proxy=main-sync. The
-        // workspace travels with the call so the gateway's tool loop resolves
-        // the editor's folder, not the adapter's own cwd.
-        const editor = resolveEditor(msg, ctx);
-        const workspace = resolveWorkspace(msg, ctx) || lastWorkspace;
-        return mainSync.call(name, p.arguments || {}, editor, workspace).then(
-          (result) => {
-            zclog.info("registry", "TOOL_CALL_OK", {
-              tool: name,
-              source: "upstream",
-              client: editor.client,
-              client_source: editor.client_source,
-              ms: Date.now() - t0,
-            });
-            return reply(result || {});
-          },
-          (err) => {
-            zclog.fail("registry", "TOOL_CALL_FAIL", {
-              tool: name,
-              source: "upstream",
-              ms: Date.now() - t0,
-              error: err.message || String(err),
-            });
-            return fail(RPC.INTERNAL_ERROR, `main server: ${err.message || String(err)}`);
-          },
-        );
+        return forwardUpstream(upstream, p.arguments);
       });
     }
 

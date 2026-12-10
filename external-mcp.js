@@ -24,6 +24,22 @@ let manager = null;
 let exitHookInstalled = false;
 let httpNames = new Set();
 
+// Fired when a deferred server finishes connecting after loadAll() already
+// returned. The gateway uses it to register late tools and refresh the
+// generated MCP client config without restarting.
+let onToolsChanged = null;
+function setOnToolsChanged(fn) {
+  onToolsChanged = typeof fn === "function" ? fn : null;
+}
+function notifyToolsChanged(reason) {
+  if (!onToolsChanged) return;
+  try {
+    onToolsChanged(reason);
+  } catch (e) {
+    console.warn("[EXTERNAL_MCP] onToolsChanged failed: " + e.message);
+  }
+}
+
 /** name -> { name, script, args, client, tools, status, lastSeen, error } */
 const stdioServers = new Map();
 
@@ -84,6 +100,13 @@ function loadFromFolder() {
           args: Array.isArray(s.args) ? s.args.map(String) : [],
           env: s.env && typeof s.env === "object" ? s.env : {},
           autoConnect: s.autoConnect !== false,
+          // Per-server connect budget (ms). Must be carried through or a
+          // server that only answers after the gateway is fully up stalls
+          // the whole external startup.
+          ...(Number(s.timeoutMs) > 0
+            ? { timeoutMs: Number(s.timeoutMs) }
+            : {}),
+          ...(s.defer === true ? { defer: true } : {}),
           source: "folder",
         });
         continue;
@@ -159,9 +182,25 @@ async function connectStdio(def) {
     cwd: __dirname,
     env: def.env,
     debug: process.env.MCP_STDIO_DEBUG === "1",
-    timeoutMs: Number(process.env.MCP_STDIO_TIMEOUT_MS || 30000),
+    // Per-server override: a server that mirrors the gateway's own HTTP
+    // surface cannot answer tools/list until the gateway is serving, so it
+    // must not hold the whole external startup hostage.
+    timeoutMs: Number(
+      def.timeoutMs || process.env.MCP_STDIO_TIMEOUT_MS || 30000,
+    ),
   });
-  const tools = await client.tools();
+  let tools;
+  try {
+    tools = await client.tools();
+  } catch (e) {
+    // A server that never answered must not leave an orphan child running.
+    try {
+      client.kill();
+    } catch (_) {
+      /* already gone */
+    }
+    throw e;
+  }
   stdioServers.set(def.name, {
     name: def.name,
     script: def.script,
@@ -187,8 +226,53 @@ async function loadAll() {
         results.push({ name: def.name, status: "registered", transport: "stdio", source: def.source });
         continue;
       }
+      // A server that only answers once the gateway itself is serving (the
+      // universal-adapter mirrors the main server) must not delay the tools
+      // that ARE ready. Connect it in the background and announce the result.
+      if (def.defer === true) {
+        const startedAt = Date.now();
+        connectStdio(def)
+          .then((res) => {
+            console.log(
+              "[EXTERNAL_MCP] " +
+                def.name +
+                " (deferred) connected tools=" +
+                (res.tools || 0) +
+                " in " +
+                (Date.now() - startedAt) +
+                "ms",
+            );
+            notifyToolsChanged(def.name);
+          })
+          .catch((e) => {
+            console.warn(
+              "[EXTERNAL_MCP] " +
+                def.name +
+                " (deferred) failed: " +
+                e.message,
+            );
+          });
+        results.push({
+          name: def.name,
+          status: "deferred",
+          transport: "stdio",
+          source: def.source,
+        });
+        continue;
+      }
       try {
+        const t0 = Date.now();
         const res = await connectStdio(def);
+        const elapsed = Date.now() - t0;
+        console.log(
+          "[EXTERNAL_MCP] " +
+            def.name +
+            " connected tools=" +
+            (res.tools || 0) +
+            " in " +
+            elapsed +
+            "ms",
+        );
         results.push({ name: def.name, ...res, source: def.source });
       } catch (e) {
         stdioServers.set(def.name, {
@@ -292,12 +376,50 @@ function getStatus() {
   return rows;
 }
 
+// Re-list tools for every connected server without dropping connections.
+// loadAll()/connectStdio() short-circuit for a server that already answered,
+// so a catalogue that grew after its first (partial) reply would stay
+// truncated for the whole process. This is the only refresh path: stdio
+// children get a fresh tools/list on the live client, HTTP servers re-handshake.
+async function relistAll() {
+  const out = [];
+  for (const [name, entry] of stdioServers) {
+    if (entry.status !== "connected" || !entry.client) continue;
+    try {
+      const tools = await entry.client.tools();
+      // Never shrink on a transient partial reply; growth is what we want.
+      if (Array.isArray(tools) && tools.length >= entry.tools.length) {
+        entry.tools = tools;
+        entry.lastSeen = Date.now();
+      }
+      out.push({
+        name,
+        ok: true,
+        tools: entry.tools.length,
+        transport: "stdio",
+      });
+    } catch (e) {
+      out.push({ name, ok: false, error: e.message, tools: entry.tools.length });
+    }
+  }
+  if (manager) {
+    try {
+      out.push(...(await manager.relistConnected()));
+    } catch (e) {
+      out.push({ ok: false, error: e.message });
+    }
+  }
+  return out;
+}
+
 function getManager() {
   return manager;
 }
 
 module.exports = {
   loadAll,
+  relistAll,
+  setOnToolsChanged,
   getAllTools,
   call,
   parseToolName,

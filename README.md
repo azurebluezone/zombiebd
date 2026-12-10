@@ -217,6 +217,14 @@ Tools are unauthenticated by design in this personal deployment (recorded
 decision D6 in `docs/EDGE-RUNTIME-SPEC.md`). Origin checks still reject
 cross-origin `tools/call` requests with HTTP 401.
 
+One tool base, every surface: the gateway, `/api/connect`, the chat agent loop
+and the universal adapter all dispatch through `executeMcpTool()`, and every
+file tool resolves relative paths through `lib/tool-paths.js`. Connecting a
+client, choosing a session directory and calling a tool from a directory other
+than the server's cwd is documented in
+[`docs/MCP-CONNECT-AND-PATHS.md`](docs/MCP-CONNECT-AND-PATHS.md); the contract
+is tested by `node tests/tool-base-check.js`.
+
 ---
 
 ## Transports
