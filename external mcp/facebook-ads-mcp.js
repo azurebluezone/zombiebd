@@ -49,7 +49,7 @@ function log(level, category, data) {
 
 // ─── MCP Protocol Constants ───────────────────────────────────────────────
 const MCP_PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "facebook-ads-mcp", version: "1.0.0" };
+const SERVER_INFO = { name: "facebook-ads-mcp", version: "3.2.1" };
 
 // ─── Official Meta Ads MCP Tools (29) ──────────────────────────────────────
 const TOOLS = [

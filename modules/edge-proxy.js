@@ -246,15 +246,19 @@ function isLoopbackHost(host) {
 }
 
 function renderCaddyLocalSite(cfg) {
-  // When MAIN_HOST is itself loopback, the main site already owns that
-  // address. Rendering a second `https://localhost` block would make Caddy
-  // reject the whole file as a duplicate site.
-  if (isLoopbackHost(cfg.mainHost)) return "";
+  // `localhost` and `127.0.0.1` are distinct Caddy site addresses, so the
+  // localhost edge is rendered even when MAIN_HOST is loopback. Only skip it
+  // when the main site already is localhost, which would be a real duplicate.
+  if (String(cfg.mainHost || "").trim().toLowerCase() === "localhost") return "";
   const lines = [
     "",
     "# Loopback TLS edge. Local OpenAI-compatible clients (and the live gate) need",
     "# the same verified TLS path as the public host, not a separate insecure or",
     "# local-only branch. Admin stays blocked here exactly as on the main site.",
+    "http://localhost {",
+    "\tredir https://localhost{uri} 308",
+    "}",
+    "",
     "https://localhost {",
     "\ttls internal",
     "\troute {",

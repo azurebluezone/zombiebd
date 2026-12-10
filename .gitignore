@@ -64,3 +64,12 @@ identity.json
 analysis.html
 project-analysis.html
 tmp/
+
+# local TLS material — never commit the private key or the local CA state
+server.key
+server.crt
+server-chain.crt
+local-root-ca.crt
+tls/caddy-data/
+tls/caddy.pid
+tls/caddy.log

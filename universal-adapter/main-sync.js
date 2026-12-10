@@ -80,9 +80,13 @@ const CALL_TIMEOUT_MS = Number(process.env.MAIN_SYNC_TIMEOUT_MS || 20000);
 // Without these headers the gateway can only report "unknown" — the exact gap
 // this sync closes. The session id is minted by the gateway's initialize and
 // echoed on every later request.
+// The relay's own id. It must match the "main-sync" profile in
+// lib/mcp-identity.js and lib/client-registry.js. A literal placeholder here
+// leaked into the gateway log as agent="client_id" — the bug this constant
+// exists to prevent, so never reintroduce a non-id value.
 const CLIENT_ID = "main-sync";
 const CLIENT_NAME = "Mission Barisal Sync";
-const CLIENT_VERSION = "1.0.0";
+const CLIENT_VERSION = "3.2.1";
 const CLIENT_PROTOCOL = "2025-11-25";
 
 const netMod = require("net");
@@ -352,10 +356,17 @@ function initializeSession(identity, workspace) {
   const session = sessionFor(identity, workspace);
   if (session.initialized) return Promise.resolve(session);
   if (session.inflight) return session.inflight;
+  // Declare the editor this session speaks for. Only an un-attributed sync
+  // (the adapter's own poll, or a call with no editor identity) declares the
+  // adapter itself. The gateway resolves clientInfo before headers, so always
+  // saying "Mission Barisal Sync" recorded every forwarded editor as the relay:
+  // the "I am my own client" bug.
+  const declaredClient =
+    identity && identity.client ? String(identity.client).slice(0, 160) : CLIENT_NAME;
   const params = {
     protocolVersion: CLIENT_PROTOCOL,
     capabilities: {},
-    clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
+    clientInfo: { name: declaredClient, version: CLIENT_VERSION },
   };
   // roots is the MCP-standard way to declare the editor's folder. The gateway
   // also honours the X-MCP-Client-Dir header, which the identity headers above
@@ -396,7 +407,7 @@ function initializeSession(identity, workspace) {
       session.initialized = true;
       zclog.info("main-sync", "HANDSHAKE_OK", {
         url: MAIN_URL,
-        client: CLIENT_ID,
+        client: declaredClient,
         protocol: session.protocolVersion,
         workspace: session.workspace || "",
         session: session.id ? session.id.slice(0, 24) : "",

@@ -32,6 +32,22 @@ const validator = require("./validator");
 const capabilities = require("./capabilities");
 const zclog = require("../lib/zc-log");
 
+// Media models are declared, never inferred from a vendor name. An
+// OpenAI-compatible aggregator can serve a vision model next to a text-only
+// one, so MEDIA_MODELS is the operator's explicit allowlist of public model
+// ids that accept image_url/input_audio parts. A DB supports_media = 0 row
+// still vetoes a declared model.
+const MEDIA_MODELS = new Set(
+  String(process.env.MEDIA_MODELS || "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+function declaredMediaModel(modelName) {
+  return MEDIA_MODELS.has(String(modelName || "").trim().toLowerCase());
+}
+
 // Adapter keyed by WIRE dialect — not by vendor marketing name.
 // `openai` covers OpenAI, vLLM, and every custom_N endpoint.
 const ADAPTERS = {
@@ -120,7 +136,10 @@ function capabilitiesFor(cfg, providerId, modelName) {
   return {
     ...base,
     tools: base.tools && supports(id, model, "tools"),
-    media: base.media && supports(id, model, "media"),
+    // A provider-level media flag covers every model it serves; MEDIA_MODELS
+    // grants media to a single model on an otherwise text-only aggregator.
+    media:
+      (base.media || declaredMediaModel(model)) && supports(id, model, "media"),
     stream: base.stream && supports(id, model, "stream"),
   };
 }
@@ -535,6 +554,7 @@ module.exports = {
   supports,
   capabilities,
   capabilitiesFor,
+  declaredMediaModel,
   normalizeMessages,
   setDatabase,
   resolveConfig,

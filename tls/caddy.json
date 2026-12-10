@@ -1,0 +1,59 @@
+{
+  "admin": {
+    "disabled": true
+  },
+  "storage": {
+    "module": "file_system",
+    "root": "/home/sahon/zombiebd/tls/caddy-data"
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "local_tls": {
+          "listen": [
+            "127.0.0.1:8444"
+          ],
+          "routes": [
+            {
+              "match": [
+                {
+                  "host": [
+                    "localhost"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "body": "ZombieBD local TLS OK\n",
+                  "status_code": 200
+                }
+              ],
+              "terminal": true
+            }
+          ],
+          "automatic_https": {
+            "disable_redirects": true
+          }
+        }
+      }
+    },
+    "tls": {
+      "automation": {
+        "policies": [
+          {
+            "subjects": [
+              "localhost"
+            ],
+            "issuers": [
+              {
+                "module": "internal",
+                "lifetime": "8760h"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

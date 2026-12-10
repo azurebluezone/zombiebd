@@ -24,6 +24,7 @@ const {
   userHomeDir,
 } = require("./lib/env");
 const { classifyDbError, isBusyError } = require("./lib/db-guard");
+const { managedUnitFromCgroup } = require("./lib/port-owner");
 const edgeProxy = require("./modules/edge-proxy");
 
 const VERSION = "3.2.1"; // keep in sync with api.js /health version
@@ -968,15 +969,12 @@ function cleanupOldProcesses() {
   // the port so exactly one owner survives — the terminal that asked for it.
   const runsUnderSystemd = runningUnderSystemd();
 
-  const unitOf = (pid) => {
+  // Read the process cgroup and ask lib/port-owner which unit, if any, systemd
+  // manages. `user@<uid>.service` is the user manager slice every terminal
+  // process lives under — not a unit, and not stoppable with systemctl.
+  const managedUnitOf = (pid) => {
     try {
-      // /proc files end with a newline; without trim the lookahead below
-      // treats the final unit as unterminated and returns the session unit.
-      const groups = fs.readFileSync("/proc/" + pid + "/cgroup", "utf8").trim();
-      const units = [...groups.matchAll(/\/([\w@.\-]+\.service)(?=\/|$)/g)].map(
-        (m) => m[1],
-      );
-      return units.length ? units[units.length - 1] : "";
+      return managedUnitFromCgroup(fs.readFileSync("/proc/" + pid + "/cgroup", "utf8"));
     } catch (_) {
       return "";
     }
@@ -1000,8 +998,8 @@ function cleanupOldProcesses() {
   if (!runsUnderSystemd) {
     for (const pid of findPidsOnPort()) {
       if (!isThisProjectServer(pid)) continue;
-      const unit = unitOf(pid);
-      if (!unit || /^user@\d+\.service$/.test(unit)) continue;
+      const unit = managedUnitOf(pid);
+      if (!unit) continue;
       console.log(
         "[CLEANUP] Stopping systemd unit " + unit +
         " so this terminal owns port " + targetPort + " ...",
@@ -1014,12 +1012,18 @@ function cleanupOldProcesses() {
     }
     // Do not kill our way out of a unit that refused to stop: systemd would
     // start it again and the two processes would keep reaping each other.
-    const stillManaged = findPidsOnPort().filter(isThisProjectServer);
+    // Only a real unit survives a kill (Restart=always). A process under the
+    // per-user manager slice (user@<uid>.service) is an ordinary terminal
+    // process: `systemctl --user stop` cannot name it, so let the kill path
+    // below own the cleanup instead of aborting the boot.
+    const stillManaged = findPidsOnPort().filter(
+      (pid) => isThisProjectServer(pid) && Boolean(managedUnitOf(pid)),
+    );
     if (stillManaged.length) {
+      const unit = managedUnitOf(stillManaged[0]);
       console.error(
-        "[CLEANUP] Port " + targetPort + " is still held by a systemd-managed " +
-        "gateway. Stop it first, then rerun: systemctl --user stop " +
-        (unitOf(stillManaged[0]) || "zombiecoder-gateway.service"),
+        "[CLEANUP] Port " + targetPort + " is still held by systemd unit " +
+        unit + ". Stop it first, then rerun: systemctl --user stop " + unit,
       );
       process.exit(1);
     }
@@ -1592,18 +1596,9 @@ async function startAll() {
     buildDist();
   }
 
-  // 6b. Local LLM bridge — idempotent. A bridge already on the port is
-  // reused, never killed; a foreign listener is reported and left alone.
-  if (process.env.BRIDGE_AUTORUN === "0") {
-    console.log("[BRIDGE] disabled by BRIDGE_AUTORUN=0");
-  } else {
-    try {
-      await startBridge();
-    } catch (err) {
-      console.warn("[BRIDGE] startup warning:", err.message);
-    }
-  }
-  
+  // 6b. The local LLM bridge is retired. The gateway talks to remote
+  // providers directly; no middleman process or socket is spawned here.
+
   // 6c. Universal adapter HTTP service — any editor can add this URL.
   // The adapter retries the gateway sync on its own, so booting it before the
   // gateway is safe; it answers its local tools immediately and pulls the

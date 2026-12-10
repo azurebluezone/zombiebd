@@ -92,7 +92,7 @@ function request(port, method, urlPath, headers, body) {
     method: "initialize",
     params: {
       protocolVersion: "2025-11-25",
-      clientInfo: { name: "zc-e2e", version: "1.0.0" },
+      clientInfo: { name: "zc-e2e", version: "3.2.1" },
       agent_id: "e2e-agent",
     },
   });

@@ -35,6 +35,7 @@ const HOST = "127.0.0.1";
 const API_PORT = Number(process.env.LIVE_HTTP_PORT || 5050);
 const EDGE_HOST = process.env.LIVE_EDGE_HOST || "localhost";
 const EDGE_PORT = Number(process.env.LIVE_EDGE_PORT || 443);
+const CADDY_ADMIN_PORT = Number(process.env.CADDY_ADMIN_PORT || 2019);
 
 let pass = 0;
 let fail = 0;
@@ -97,17 +98,74 @@ function requestJson(port, method, pathname, body, options) {
   });
 }
 
-function edgeGet(pathname) {
+let edgeCaCache;
+
+// Caddy's internal CA is not in Node's trust store. Ask the loopback admin
+// API for the running instance's root + intermediate, so the live edge probe
+// still verifies the chain instead of disabling TLS verification. An explicit
+// LIVE_EDGE_CA file wins; a public edge keeps Node's default trust store.
+function loadEdgeCa() {
+  if (edgeCaCache !== undefined) return Promise.resolve(edgeCaCache);
+  const explicit = process.env.LIVE_EDGE_CA;
+  if (explicit) {
+    try {
+      edgeCaCache = fs.readFileSync(path.resolve(ROOT, explicit), "utf8");
+    } catch (_) {
+      edgeCaCache = null;
+    }
+    return Promise.resolve(edgeCaCache);
+  }
   return new Promise((resolve) => {
-    const req = https.request(
-      {
-        host: EDGE_HOST,
-        port: EDGE_PORT,
-        path: pathname,
-        method: "GET",
-        servername: EDGE_HOST,
-        headers: { Accept: "application/json" },
+    const req = http.get(
+      { host: HOST, port: CADDY_ADMIN_PORT, path: "/pki/ca/local", timeout: 2000 },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          text += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const body = JSON.parse(text);
+            edgeCaCache =
+              [body.root_certificate, body.intermediate_certificate]
+                .filter(
+                  (pem) =>
+                    typeof pem === "string" && pem.includes("BEGIN CERTIFICATE"),
+                )
+                .join("\n") || null;
+          } catch (_) {
+            edgeCaCache = null;
+          }
+          resolve(edgeCaCache);
+        });
       },
+    );
+    req.on("error", () => {
+      edgeCaCache = null;
+      resolve(null);
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      edgeCaCache = null;
+      resolve(null);
+    });
+  });
+}
+
+function edgeGet(pathname, ca) {
+  return new Promise((resolve) => {
+    const options = {
+      host: EDGE_HOST,
+      port: EDGE_PORT,
+      path: pathname,
+      method: "GET",
+      servername: EDGE_HOST,
+      headers: { Accept: "application/json" },
+    };
+    if (ca) options.ca = ca;
+    const req = https.request(
+      options,
       (res) => {
         let text = "";
         res.setEncoding("utf8");
@@ -130,6 +188,15 @@ function edgeGet(pathname) {
     });
     req.end();
   });
+}
+
+async function edgeGetVerified(pathname) {
+  const first = await edgeGet(pathname);
+  if (first.status === 0 && /certificate|self.signed|issuer/i.test(first.error || "")) {
+    const ca = await loadEdgeCa();
+    if (ca) return edgeGet(pathname, ca);
+  }
+  return first;
 }
 
 function mcp(method, params) {
@@ -430,21 +497,21 @@ async function liveChecks() {
     "status=" + workingDir.status,
   );
 
-  const admin = await edgeGet("/admin");
+  const admin = await edgeGetVerified("/admin");
   check(
     "edge /admin answers 404",
     admin.status === 404,
     "status=" + admin.status + (admin.error ? " error=" + admin.error : ""),
   );
 
-  const adminApi = await edgeGet("/api/admin");
+  const adminApi = await edgeGetVerified("/api/admin");
   check(
     "edge /api/admin answers 404",
     adminApi.status === 404,
     "status=" + adminApi.status + (adminApi.error ? " error=" + adminApi.error : ""),
   );
 
-  const edgeHealth = await edgeGet("/health");
+  const edgeHealth = await edgeGetVerified("/health");
   check(
     "edge /health answers 200",
     edgeHealth.status === 200 &&

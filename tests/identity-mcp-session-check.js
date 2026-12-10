@@ -169,7 +169,7 @@ async function initializeMcp() {
       method: "initialize",
       params: {
         protocolVersion: "2025-06-18",
-        clientInfo: { name: "opencode", version: "1.0.0" },
+        clientInfo: { name: "opencode", version: "3.2.1" },
         roots: [{ uri: "file://" + ROOT }],
       },
     },

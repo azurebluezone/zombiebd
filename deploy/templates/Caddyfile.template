@@ -15,6 +15,13 @@
 {{ACME_GLOBAL}}
 }
 
+# Canonical HTTP entry. The loopback URL must reach this gateway, not another
+# local project's HTTPS UI that happens to register its own redirect server.
+# The redirect target is the same host on the local TLS port (443).
+http://{{MAIN_HOST}} {
+	redir https://{{MAIN_HOST}}{uri} 308
+}
+
 # Main site -> API. TLS terminates here. `tls internal` gives the configured
 # main host a self-signed certificate from Caddy's local CA, so the loopback
 # URL works offline without a public DNS name.

@@ -69,7 +69,7 @@ assert.notStrictEqual(pathName.name, OTHER_PROJECT, "path name never displayed")
 const cachedPath = identity.resolveIdentity({
   clientInfo: {},
   headers: ua("ktor-client"),
-  cached: { client: "/home/sahon/zombiebd/workspaces/zc-live-123" },
+  cached: { client: path.join(process.cwd(), "workspaces", "zc-live-123") },
   workspaces: [WORKSPACE, OTHER_PROJECT],
 });
 assert.strictEqual(cachedPath.id, "jetbrains");

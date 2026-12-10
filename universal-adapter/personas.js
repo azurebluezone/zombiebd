@@ -19,7 +19,7 @@
 /** Immutable system identity — "digital DNA" (metadata concept). Read-only. */
 const IDENTITY = Object.freeze({
   name: "ZombieCoder",
-  version: "1.0.0",
+  version: "3.2.1",
   tagline: "\u09af\u09c7\u0996\u09be\u09a8\u09c7 \u0995\u09cb\u09a1 \u0993 \u0995\u09a5\u09be \u09ac\u09b2\u09c7",
   owner: "Sahon Srabon",
   organization: "Developer Zone",

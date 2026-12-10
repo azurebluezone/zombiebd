@@ -91,10 +91,19 @@ let copyRoot = "";
 try {
   copyRoot = fs.mkdtempSync(path.join(TEST_ROOT, "zbd-portability-"));
   const tracked = listed.stdout.toString("utf8").split("\0").filter(Boolean);
+  const missing = [];
   for (const rel of tracked) {
     const source = path.join(ROOT, rel);
     const target = path.join(copyRoot, rel);
-    const stat = fs.lstatSync(source);
+    let stat;
+    try {
+      stat = fs.lstatSync(source);
+    } catch (err) {
+      // A tracked path deleted in the working tree must fail as a named check,
+      // not crash the whole acceptance run with an unhandled ENOENT.
+      missing.push(rel);
+      continue;
+    }
     if (stat.isSymbolicLink()) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.symlinkSync(fs.readlinkSync(source), target);
@@ -112,6 +121,11 @@ try {
       !fs.existsSync(path.join(copyRoot, "dist")) &&
       !fs.existsSync(path.join(copyRoot, "node_modules")),
     "files=" + tracked.length,
+  );
+  check(
+    "every tracked file exists in the working tree",
+    missing.length === 0,
+    missing.length ? "missing=" + missing.slice(0, 5).join(",") : "0 missing",
   );
 
   const clonedEnv = Object.assign({}, process.env, {

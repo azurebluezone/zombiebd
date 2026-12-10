@@ -565,13 +565,19 @@ async function main() {
   }
 
   // ── 4. UI wiring ───────────────────────────────────────────
-  await expectAsync("web UI uploads on attach and sends attachment ids", () => {
-    const html = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
-    assert.match(html, /fetch\(config\.serverUrl \+ '\/api\/chat\/upload'/);
-    assert.match(html, /'X-File-Name': encodeURIComponent\(file\.name\)/);
-    assert.match(html, /let pendingAttachments = \[\]/);
-    assert.match(html, /attachments: attachments \|\| \[\]/);
-    assert.match(html, /callAgent\(chat, display, attachments\)/);
+  // The chat moved to public/chat.html (public/index.html is the landing
+  // page now), and the browser ingests files itself: the hidden file input
+  // feeds addAttachments, and buildModelMessage turns each attachment into a
+  // real text/image_url/input_audio part. The server route stays covered by
+  // section 4 above; this block pins the shipped browser path.
+  await expectAsync("web UI ingests attachments and sends real parts", () => {
+    const html = fs.readFileSync(path.join(ROOT, "public", "chat.html"), "utf8");
+    assert.match(html, /id="hiddenFileInput" onchange="fileSelected\(this, 'file'\)"/);
+    assert.match(html, /async function addAttachments\(files, bucket\)/);
+    assert.match(html, /function buildModelMessage\(m\)/);
+    assert.match(html, /parts\.push\(\{ type: 'image_url'/);
+    assert.match(html, /parts\.push\(\{ type: 'input_audio'/);
+    assert.match(html, /File "\$\{a\.name\}"/);
   });
 
   fs.rmSync(TMP, { recursive: true, force: true });

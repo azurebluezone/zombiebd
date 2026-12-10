@@ -22,7 +22,7 @@ DOC="docs/HANDOVER-2026-12-07-CONTEXT-BUDGET.md"
 [ -f "$PROBE_DIR/hello.txt" ] || note "hello.txt missing"
 if [ -f "$PROBE_JSON" ]; then
   grep -q '"marker": "CWD_PROBE_OK"' "$PROBE_JSON" || note "CWD_PROBE_OK missing"
-  grep -q '"pwd": "/home/sahon/zombiebd/workspaces/cwd-probe-20261207"' "$PROBE_JSON" ||
+  grep -q '"pwd": "'"$(pwd)"'/workspaces/cwd-probe-20261207"' "$PROBE_JSON" ||
     note "probe pwd does not match the probe directory"
 fi
 

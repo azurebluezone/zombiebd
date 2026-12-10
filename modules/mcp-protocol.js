@@ -135,6 +135,11 @@ const EDITOR_PROFILES = Object.freeze([
   }),
 ]);
 
+// Profiles that are a relay/aggregator, not an editor. A relay forwards for
+// someone else, so it must never be written to an editor column or shown as
+// the user's client (same rule as RELAY_IDS in lib/client-registry.js).
+const RELAY_EDITOR_IDS = new Set(["main-sync"]);
+
 function clean(value) {
   if (value === undefined || value === null) return "";
   return String(value).trim();
@@ -189,14 +194,16 @@ function detectEditor(clientInfo, headers) {
     .join(" ");
   if (!haystack) return null;
   for (const profile of EDITOR_PROFILES) {
-    if (profile.match.some((pattern) => pattern.test(haystack))) {
-      return {
-        id: profile.id,
-        label: profile.label,
-        transport: profile.transport,
-        notes: profile.notes,
-      };
-    }
+    if (!profile.match.some((pattern) => pattern.test(haystack))) continue;
+    // A relay is a client id, never an editor: the editor behind it was not
+    // transmitted, so an empty column is the truthful answer.
+    if (RELAY_EDITOR_IDS.has(profile.id)) return null;
+    return {
+      id: profile.id,
+      label: profile.label,
+      transport: profile.transport,
+      notes: profile.notes,
+    };
   }
   return null;
 }

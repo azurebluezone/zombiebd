@@ -13,7 +13,7 @@
 //       8  | Core Modules (require: http, https, crypto, fs, path, net, os)
 //      18  | Domain Configuration (detectDomain, getDomainConfig)
 //      25  | .env Loader (zero-dependency)
-//      50  | Config Constants (PORT, OPENCODE_BASE, LOG_DIR, DATA_DIR, etc.)
+//      50  | Config Constants (PORT, LOG_DIR, DATA_DIR, etc.)
 //      63  | User-Agent Constant + ALLOWED_DIRS
 //      74  | Domain Detection (DETECTED_DOMAIN, DOMAIN_CFG)
 //      87  | Pusher Config (optional) + SSE Clients Map + UDS_PATH
@@ -182,11 +182,15 @@ const customProviders = require("./provider/custom.js");
 const providerDefaults = require("./provider/defaults");
 const providerTransport = require("./provider/transport");
 const providerCapabilities = require("./provider/capabilities");
+const mediaRouting = require("./lib/media-routing.js");
 const providerSecretStore = require("./lib/secret-store");
 const adminApi = require("./lib/admin-routes");
 // Projects layer (2026-12-07): per-user project rows own a directory, and a
 // browser execution binds its session to that directory.
 const adminProjects = require("./lib/admin-projects");
+// Browser chat routes: /chat, /chat/project/:id and the user-scoped
+// /api/chat/* restore surface. Ownership checks live in the module.
+const chatSessionRoutes = require("./lib/chat-session-routes");
 const projectsStore = require("./lib/projects-store.js");
 const mcpServers = require("./lib/mcp-servers");
 const adminDbTools = require("./lib/admin-db-tools");
@@ -262,6 +266,8 @@ function adminApiContext() {
     dataDir: RUNTIME_PATHS.dataDir,
     dbPath: RUNTIME_PATHS.dbPath,
     projectRoot: PROJECT_ROOT,
+    publicDir: path.resolve(__dirname, "public"),
+    usersAuth,
     // Runtime log rack: the exact file and dir zc-log writes (LOG_DIR env wins).
     get logDir() { return RUNTIME_PATHS.logDir; },
     get logFile() { return zclog.file; },
@@ -311,11 +317,6 @@ const MAX_BODY_SIZE = sizeBudget.limit("MAX_BODY_SIZE");
 // Unique per-process fingerprint — lets multi-instance tests prove that
 // two `node api.js` runs on one machine really are independent processes.
 const INSTANCE_ID = process.env.INSTANCE_ID || crypto.randomUUID();
-const OPENCODE_BASE = providerDefaults.resolveBaseUrl(
-  "opencode",
-  process.env.OPENCODE_BASE,
-  { env: process.env },
-);
 const MAX_DEBATE_ROUNDS = parseInt(process.env.MAX_DEBATE_ROUNDS || "0", 10);
 // ─── Runtime paths (lib/env.js — the only resolver) ─────────
 // DATA_DIR/LOG_DIR/CACHE_DIR/dbPath resolve once, anchored at APP_ROOT.
@@ -992,19 +993,9 @@ function usableProviderKey(raw) {
 }
 
 // NO HARDCODED MODELS — every provider loads its model list from env:
-//   OPENCODE_MODELS, GROQ_MODELS, GEMINI_MODELS, CUSTOM_PROVIDER_N_MODELS
-// Priorities also come from env: OPENCODE_PRIORITY, GROQ_PRIORITY, ...
+//   GROQ_MODELS, GEMINI_MODELS, CUSTOM_PROVIDER_N_MODELS
+// Priorities also come from env: GROQ_PRIORITY, GEMINI_PRIORITY, ...
 const PROVIDER_CONFIG = {
-  opencode: {
-    name: "OpenCode",
-    baseUrl: providerDefaults.resolveBaseUrl("opencode", process.env.OPENCODE_BASE, {
-      env: process.env,
-    }),
-    key: usableProviderKey(process.env.OPENCODE_API_KEY),
-    priority: parseInt(process.env.OPENCODE_PRIORITY || "999", 10), // NaN-proof: unset → lowest
-    type: process.env.OPENCODE_TYPE || "openai",
-    models: parseModelsEnv(process.env.OPENCODE_MODELS || ""),
-  },
   // ── Groq ─────────────────────────────────────────────────
   // One provider among the others: whichever healthy provider advertises a
   // requested model is eligible, in normal priority order.
@@ -1033,76 +1024,6 @@ const PROVIDER_CONFIG = {
   // ── Cloudflare — REMOVED as a provider (2026-10-11, user request).
   //    No CF_* env vars, no provider entry, no DB rows, no docs. The generic
   //    CUSTOM_PROVIDER_N_* env mechanism covers any future OpenAI-compatible GW.
-  // ── Ollama ───────────────────────────────────────────────
-  // One provider with one wire dialect. Whether the configured base URL is
-  // a loopback server or a hosted endpoint changes nothing in routing; the
-  // same adapter, capability gate, and normalizer handle both.
-  ollama: {
-    name: "Ollama",
-    baseUrl: providerDefaults.resolveBaseUrl("ollama", process.env.OLLAMA_BASE, {
-      env: process.env,
-      dialect: process.env.OLLAMA_DIALECT || "",
-    }),
-    // Each provider has its own credential; no fallback key is shared.
-    key: usableProviderKey(process.env.OLLAMA_API_KEY),
-    priority: parseInt(process.env.OLLAMA_PRIORITY || "999", 10), // NaN-proof: unset → lowest
-    type: process.env.OLLAMA_TYPE || "openai",
-    // The dialect, not the provider id, selects the wire format. "ollama"
-    // means the native /api/chat path; "openai" means /v1/chat/completions.
-    dialect: process.env.OLLAMA_DIALECT || "ollama",
-    // Provider calls can exceed the 60s transport default while still
-    // producing a valid answer. Both deadlines come from one resolver.
-    ...resolveProviderTimeouts("ollama", process.env),
-    // Model list is not hardcoded: the DB or provider sync supplies it. The
-    // env override keeps Ollama tags intact ("qwen2:0.5b" is one model id).
-    models: parseCustomModelsEnv(process.env.OLLAMA_MODELS || ""),
-    // Model discovery is dynamic (the server can start or stop while the
-    // gateway runs). This is a capability, not a "local" category.
-    dynamicModels: true,
-  },
-  // ── Ollama Hosted ─────────────────────────────────────────
-  // A second Ollama provider with its own credential and model list. It uses
-  // the same native dialect; nothing in routing treats it as a "cloud" type.
-  ollama_cloud: {
-    name: "Ollama Hosted",
-    baseUrl: providerDefaults.resolveBaseUrl("ollama_cloud", process.env.OLLAMA_CLOUD_BASE, {
-      env: process.env,
-      dialect: process.env.OLLAMA_CLOUD_DIALECT || "",
-    }),
-    key: usableProviderKey(process.env.OLLAMA_CLOUD_API_KEY),
-    priority: parseInt(process.env.OLLAMA_CLOUD_PRIORITY || "999", 10),
-    type: process.env.OLLAMA_CLOUD_TYPE || "openai",
-    dialect: process.env.OLLAMA_CLOUD_DIALECT || "ollama",
-    // Same resolver as the local Ollama entry, with the cloud env prefix.
-    ...resolveProviderTimeouts("ollama_cloud", process.env),
-    models: parseCustomModelsEnv(process.env.OLLAMA_CLOUD_MODELS || ""),
-    dynamicModels: true,
-  },
-  // ── Local LLM bridge (first-class provider) ────────────────
-  // The bridge is one OpenAI-compatible source. Its own upstream discovery
-  // stays inside the bridge; the gateway does not make it a router above the
-  // other providers.
-  bridge: {
-    name: "Local LLM Bridge",
-    baseUrl: providerDefaults.resolveBaseUrl("bridge", process.env.BRIDGE_BASE, {
-      env: process.env,
-    }),
-    // UDS-first: the gateway reaches the bridge over one socket under
-    // APP_ROOT. A DB row can override socket_path; TCP stays opt-in.
-    socketPath: path.resolve(
-      PROJECT_ROOT,
-      process.env.BRIDGE_SOCKET || DEFAULTS.BRIDGE_SOCKET,
-    ),
-    key: usableProviderKey(process.env.BRIDGE_API_KEY),
-    priority: parseInt(process.env.BRIDGE_PRIORITY || "999", 10),
-    type: "openai",
-    models: parseCustomModelsEnv(process.env.BRIDGE_MODELS || ""),
-    enabled: process.env.BRIDGE_ENABLED !== "0",
-    dynamicModels: true,
-    // The gateway deadline must not fire before the bridge's own upstream
-    // timeout; the resolver adds the grace.
-    ...resolveProviderTimeouts("bridge", process.env),
-  },
 };
 
 // Every provider object keeps the env key separately from the effective key.
@@ -1605,8 +1526,16 @@ function initModelsDb(attempt) {
     // working_dir, working_dir_id, last_active, transport). Idempotent, so an
     // older DB gets them through ALTER on the next boot.
     sessionLogStore.ensureSchema(MODELS_DB);
+    // Session → conversation ledger. CREATE IF NOT EXISTS + ALTER only for a
+    // missing column, so a restart/fresh system never replaces live rows.
+    sessionConversationStore.ensureSchema(MODELS_DB);
+    // Conversation turns (user prompt + assistant answer). Idempotent; an
+    // older DB gains only the missing columns.
+    sessionMessageStore.ensureSchema(MODELS_DB);
     // MCP connection ledger: url/method/client/handshake/tools per call.
     mcpLedger.ensureSchema(MODELS_DB);
+    // Client registry: idempotent table + indexes on every boot.
+    clientRegistry.ensureSchema(MODELS_DB);
     // Projects layer: one row per user project, path-bound to the browser
     // execution session. Idempotent CREATE + indexes on every boot.
     projectsStore.ensureSchema(MODELS_DB);
@@ -1821,11 +1750,8 @@ function syncModelsToDb(options) {
 // user edits .env) without a server restart.
 function refreshBuiltinProviderEnv() {
   const pairs = [
-    ["opencode", "OPENCODE_BASE", "OPENCODE_API_KEY", "OPENCODE_PRIORITY"],
     ["groq", "GROQ_BASE", "GROQ_API_KEY", "GROQ_PRIORITY"],
     ["gemini", "GEMINI_BASE", "GEMINI_API_KEY", "GEMINI_PRIORITY"],
-    ["ollama", "OLLAMA_BASE", "OLLAMA_API_KEY", "OLLAMA_PRIORITY"],
-    ["ollama_cloud", "OLLAMA_CLOUD_BASE", "OLLAMA_CLOUD_API_KEY", "OLLAMA_CLOUD_PRIORITY"],
   ];
   for (const [id, baseKey, keyKey, priorityKey] of pairs) {
     const p = PROVIDER_CONFIG[id];
@@ -1845,7 +1771,6 @@ function refreshBuiltinProviderEnv() {
 function syncEnvModelsToDb() {
   if (!MODELS_DB) return { ok: false, error: "sqlite unavailable" };
   const before = {
-    opencode: PROVIDER_CONFIG.opencode.models.length,
     groq: PROVIDER_CONFIG.groq.models.length,
     gemini: PROVIDER_CONFIG.gemini.models.length,
   };
@@ -1862,18 +1787,8 @@ function syncEnvModelsToDb() {
       p.custom === true ? list : providerModels.mergeDynamicModels(cached, list);
     p.envModels = list.length ? list.slice() : null;
   };
-  if (PROVIDER_CONFIG.opencode.enabled !== false) {
-    applyEnvModels("opencode", process.env.OPENCODE_MODELS, parseModelsEnv);
-  }
   applyEnvModels("groq", process.env.GROQ_MODELS, parseModelsEnv);
   applyEnvModels("gemini", process.env.GEMINI_MODELS, parseModelsEnv);
-  applyEnvModels("ollama", process.env.OLLAMA_MODELS, parseCustomModelsEnv);
-  applyEnvModels(
-    "ollama_cloud",
-    process.env.OLLAMA_CLOUD_MODELS,
-    parseCustomModelsEnv,
-  );
-  applyEnvModels("bridge", process.env.BRIDGE_MODELS, parseCustomModelsEnv);
   // Re-scan CUSTOM_PROVIDER_N_* env vars (adds new / updates existing).
   loadCustomProviders();
   // DB rows are applied AFTER the env scan: a provider edited in admin keeps
@@ -1893,7 +1808,6 @@ function syncEnvModelsToDb() {
   log("INFO", "ENV_MODELS_SYNCED", {
     before,
     after: {
-      opencode: PROVIDER_CONFIG.opencode.models.length,
       groq: PROVIDER_CONFIG.groq.models.length,
       gemini: PROVIDER_CONFIG.gemini.models.length,
     },
@@ -5108,14 +5022,14 @@ function publicBaseUrl() {
 
 // Issue a verified session and mark it in both sessions and users. The cookie
 // carries the token; the DB stores its sha256 so a DB dump cannot be replayed.
-function issueUserSession(user, req) {
+function issueUserSession(user, req, extraDevice) {
   const token = usersAuth.generateSessionToken();
   const sid = "s_" + crypto.randomBytes(8).toString("hex");
   const now = Date.now();
   const expires = now + SESSION_TTL_MS;
   const ip = usersAuth.clientIp(req);
   const ua = String((req && req.headers && req.headers["user-agent"]) || "").slice(0, 512);
-  const device = usersAuth.deviceInfo(req);
+  const device = usersAuth.deviceInfo(req, extraDevice);
   MODELS_DB.prepare(
     `INSERT INTO sessions
        (id, user_id, token, created_at, expires_at, verified, verified_at, last_seen, ip, user_agent, device_info)
@@ -5139,7 +5053,7 @@ function touchUserAccess(user, req) {
       "UPDATE users SET last_ip = ?, device_info = ?, last_seen = ? WHERE id = ?",
     ).run(
       usersAuth.clientIp(req),
-      usersAuth.deviceInfo(req),
+      usersAuth.deviceInfo(req, req.headers["x-device-info"]),
       Date.now(),
       user.id,
     );
@@ -5203,6 +5117,7 @@ function authFromRequest(req) {
     const byKey = userRowByApiKey(sessionToken);
     if (byKey) {
       if (!usersAuth.isActive(byKey)) return { ok: false, reason: "user pending admin approval" };
+      touchUserAccess(byKey, req);
       return { ok: true, user: byKey };
     }
     if (bearer.startsWith("Bearer ")) return { ok: false, reason: "invalid session token" };
@@ -5211,6 +5126,7 @@ function authFromRequest(req) {
     const user = userRowByApiKey(apiKey);
     if (!user) return { ok: false, reason: "invalid api key" };
     if (!usersAuth.isActive(user)) return { ok: false, reason: "user pending admin approval" };
+    touchUserAccess(user, req);
     return { ok: true, user: user };
   }
   return { ok: null };
@@ -5712,6 +5628,8 @@ function logToolBudget(providerId, model, budget, extra) {
     limit: budget.limit,
     sent: budget.tools.length,
     dropped: budget.dropped,
+    dropped_names: budget.droppedNames,
+    tokens_per_sec: budget.prefillTokensPerSec,
     pinned: budget.pinned,
     bytes: budget.bytes,
     est_tokens: budget.estTokens,
@@ -6320,10 +6238,20 @@ const {
   flushAllSessions,
 } = sessionRegistry;
 const sessionLogStore = require("./lib/session-log-store.js");
+// session_conversations: one session carries many conversations; this table
+// keeps the session_id → conversation_id mapping plus the agent/model/provider
+// that served each conversation (admin Session detail reads it).
+const sessionConversationStore = require("./lib/session-conversation-store.js");
+// session_messages: the user/assistant turns inside a conversation. The admin
+// conversation view pages it 10 at a time like a chat interface.
+const sessionMessageStore = require("./lib/session-message-store.js");
 // mcp_connections: per-URL/method/client handshake + tools ledger. Separate
 // from session_log because one connection can call many methods and the
 // operator asked for method/tools detail, not only a session row.
 const mcpLedger = require("./lib/mcp-ledger.js");
+// mcp_clients: one durable row per client + workspace, with the editor
+// attribution and the handshake/request counters the operator asked for.
+const clientRegistry = require("./lib/client-registry.js");
 
 // ─── CLIENT LIST PERSISTENCE ─────────────────────────────
 // v3.2.1 — buffered: in-memory cache + ~1s debounced flush + MAX cap.
@@ -6691,7 +6619,11 @@ function callModelStream(
     // committed, so a later failure is reported, never silently swapped.
     if (!providerOverride && smartRoute.isSmartRouteModel(model)) {
       const group = smartRoute.getGroup(MODELS_DB, model);
-      const attempts = buildSmartRouteAttempts(group);
+      const attempts = mediaRouting.orderAttemptsForMedia(
+        buildSmartRouteAttempts(group),
+        messages,
+        providerRegistry.capabilitiesFor,
+      );
       if (!attempts.length) {
         resolve({
           success: false,
@@ -6789,6 +6721,7 @@ function callModelStream(
         providerMax: toolBudget.providerMaxOf(config),
         timeoutMs: config.streamTimeout || resolveProviderTimeouts("", process.env).streamTimeout,
         intent: toolBudgetIntent(messages),
+        localProvider: isLoopbackUrl(config.baseUrl),
       });
       tools = toolRegister.prepare(providerId, resolvedApiModel, budget.tools, config);
       if (!providerOverride && !_retryCount) {
@@ -7011,7 +6944,11 @@ function callModel(
     // with an explicit override, so rate limits and cooldowns still apply.
     if (!providerOverride && smartRoute.isSmartRouteModel(model)) {
       const group = smartRoute.getGroup(MODELS_DB, model);
-      const attempts = buildSmartRouteAttempts(group);
+      const attempts = mediaRouting.orderAttemptsForMedia(
+        buildSmartRouteAttempts(group),
+        messages,
+        providerRegistry.capabilitiesFor,
+      );
       if (!attempts.length) {
         resolve({
           success: false,
@@ -7183,6 +7120,7 @@ function callModel(
         providerMax: toolBudget.providerMaxOf(config),
         timeoutMs: config.timeout || resolveProviderTimeouts("", process.env).timeout,
         intent: toolBudgetIntent(messages),
+        localProvider: isLoopbackUrl(config.baseUrl),
       });
       tools = toolRegister.prepare(providerId, resolvedApiModel, budget.tools, config);
       if (!providerOverride && !_retryCount) {
@@ -11986,8 +11924,58 @@ function matchGlob(relPath, pattern) {
   }
 }
 
+// Every /mcp call lands in mcp_clients, not only initialize. Attribution is
+// bound to the MCP session id issued by initialize, never to the HTTP socket:
+// one keep-alive socket can carry several clients, and the socket cache from
+// the previous client must not relabel a new initialize.
+const mcpRegistrySessions = new Map(); // sessionId -> { client_id, client_name, workspace_dir }
+
+function bindRegistrySession(sessionId, row) {
+  if (!sessionId) return;
+  mcpRegistrySessions.set(sessionId, {
+    client_id: row.client_id,
+    client_name: row.client_name || row.client_id,
+    workspace_dir: row.workspace_dir || "",
+  });
+  if (mcpRegistrySessions.size > 500) {
+    const oldest = mcpRegistrySessions.keys().next().value;
+    if (oldest) mcpRegistrySessions.delete(oldest);
+  }
+}
+
+function touchClientRegistry(req) {
+  if (!MODELS_DB) return;
+  try {
+    const h = (req && req.headers) || {};
+    const sid = String(
+      h["mcp-session-id"] || h["x-mcp-session-id"] || h["x-session-id"] || "",
+    ).trim();
+    // No known session yet: this is an initialize (or a stray call), and the
+    // handshake recorder is the only truthful writer for it.
+    const bound = sid ? mcpRegistrySessions.get(sid) : null;
+    if (!bound || !bound.client_id) return;
+    const actor = requestActor(req);
+    const workspace = (sid && sessionDirs.get(sid)) || bound.workspace_dir || mcpWorkingDir || "";
+    clientRegistry.touch(MODELS_DB, {
+      client_id: bound.client_id,
+      client_name: bound.client_name,
+      agent: actor.agent,
+      user_agent: actor.user_agent,
+      transport: "mcp",
+      session_id: sid,
+      workspace_dir: workspace,
+      workspace_id: sessionRegistry.workingDirIdFor(workspace),
+    });
+  } catch (registryTouchError) {
+    log("WARN", "CLIENT_REGISTRY_TOUCH_FAILED", {
+      error: registryTouchError.message,
+    });
+  }
+}
+
 function handleMCP(req, res) {
   const startTime = Date.now();
+  touchClientRegistry(req);
   const clientNameFromHeader = req.headers["x-mcp-client-name"] || "";
   const workspaceIdFromHeader = req.headers["x-zc-workspace-id"] || "";
   let clientDirFromHeader = req.headers["x-mcp-client-dir"] || "";
@@ -12263,6 +12251,40 @@ function handleMCP(req, res) {
       }
       mcpClients.set(effectiveName, clientData);
       saveClient(clientData);
+      // Durable handshake row. classifyIdentity refuses to guess an editor
+      // behind the main-sync relay: editor="" and confidence="relay".
+      try {
+        const classified = clientRegistry.classifyIdentity({
+          clientInfo: params && params.clientInfo,
+          headers: req.headers,
+        });
+        clientRegistry.recordHandshake(MODELS_DB, {
+          client_id: identity.id,
+          client_name: effectiveName,
+          editor: classified.editor,
+          editor_source: classified.editor_source,
+          identity_confidence: classified.identity_confidence,
+          identity_note: classified.identity_note,
+          agent: actor.agent,
+          user_agent: actor.user_agent,
+          transport: "mcp",
+          protocol_version: negotiated.version,
+          session_id: sessionId,
+          workspace_dir: clientData.working_dir,
+          workspace_id: sessionRegistry.workingDirIdFor(clientData.working_dir),
+        });
+        // Bind the session id to this exact client so later tool calls on the
+        // same keep-alive socket cannot inherit another client's identity.
+        bindRegistrySession(sessionId, {
+          client_id: identity.id,
+          client_name: effectiveName,
+          workspace_dir: clientData.working_dir || "",
+        });
+      } catch (registryHandshakeError) {
+        log("WARN", "CLIENT_REGISTRY_HANDSHAKE_FAILED", {
+          error: registryHandshakeError.message,
+        });
+      }
 
       // session_log: durable per-user mapping. This is the row the admin
       // Sessions page reads; the live transport stays in sessions.json.
@@ -12297,6 +12319,20 @@ function handleMCP(req, res) {
         client_source: identity.source,
         client_version: clientVersion,
         handshake_at: Date.now(),
+      });
+      // MCP sessions start their first conversation here; later tool calls
+      // reuse the same conversation id unless the client sends a new one.
+      recordConversationTouch(sessionId, {
+        conversation_id: sessionId,
+        editor: editor ? editor.id : "mcp",
+        client_id: effectiveName,
+        agent_id: mcpAgentId,
+        agent: mcpAgentId,
+        transport: "mcp",
+        project_dir: sessionWorkingDir,
+        user_id: mcpAuth.ok === true && mcpAuth.user ? mcpAuth.user.id : 0,
+        message_count: 0,
+        request: false,
       });
       mcpLedger.record(MODELS_DB, mcpConnectionRow(req, {
         method: "initialize",
@@ -13743,6 +13779,54 @@ function recordSessionTouch(sessionId, info) {
 }
 
 /**
+ * Session → conversation touch. A session can own many conversations; the
+ * conversation id comes from the client (body/header) or the session's own
+ * conversation, and every request increments that conversation's counters.
+ */
+function recordConversationTouch(sessionId, info) {
+  if (!sessionId || !MODELS_DB || !info || !info.conversation_id) return;
+  try {
+    sessionConversationStore.touch(
+      MODELS_DB,
+      Object.assign({ session_id: sessionId }, info),
+    );
+  } catch (e) {
+    log("DEBUG", "SESSION_CONVERSATION_FAIL", { error: e.message });
+  }
+}
+
+/**
+ * One canonical conversation id for a chat request: explicit
+ * x-conversation-id header, then body conversation_id, then the session's own
+ * conversation id. Trimmed and capped so a hostile client cannot grow the key.
+ */
+function resolveConversationId(req, parsed, sessionId) {
+  const header = (req && req.headers && req.headers["x-conversation-id"]) || "";
+  const body = (parsed && (parsed.conversation_id || parsed.conversationId)) || "";
+  const explicit = String(header || body || "").trim();
+  if (explicit) return explicit.slice(0, 200);
+  const session = sessionId ? getSession(sessionId) : null;
+  return String((session && session.conversation_id) || sessionId || "").slice(0, 200);
+}
+
+/**
+ * Persist one chat turn. The admin conversation view reads these rows; empty
+ * content is skipped so a provider failure cannot create a blank bubble.
+ */
+function recordChatMessage(sessionId, conversationId, info) {
+  if (!sessionId || !conversationId || !MODELS_DB || !info) return 0;
+  try {
+    return sessionMessageStore.append(
+      MODELS_DB,
+      Object.assign({ session_id: sessionId, conversation_id: conversationId }, info),
+    );
+  } catch (e) {
+    log("DEBUG", "SESSION_MESSAGE_FAIL", { error: e.message });
+    return 0;
+  }
+}
+
+/**
  * Build one mcp_connections row from the live request. Identity comes from the
  * same truthful resolver the logs use; explicit per-method facts override the
  * defaults. A missing MODELS_DB is a no-op inside mcpLedger.record.
@@ -13841,6 +13925,50 @@ function recordRequestLog(row) {
         `DELETE FROM request_log WHERE id IN (
            SELECT id FROM request_log ORDER BY id DESC LIMIT -1 OFFSET 20000)`
       ).run();
+    }
+    // Session → conversation ledger: every completed request is one touch of
+    // the conversation it belongs to, with the agent/model/provider that
+    // actually served it. Missing home fields fall back to the session row.
+    if (row.session_id) {
+      let conversationId = row.conversation_id || "";
+      if (!conversationId) {
+        try {
+          const durable = sessionLogStore.get(MODELS_DB, row.session_id);
+          conversationId =
+            (durable && durable.conversation_id) || row.session_id;
+        } catch (_) {
+          conversationId = row.session_id;
+        }
+      }
+      recordConversationTouch(row.session_id, {
+        conversation_id: conversationId,
+        editor: row.editor || "",
+        client_id: row.client_id || "",
+        agent_id: row.agent_id || row.agent || "",
+        agent: row.agent || "",
+        model: row.model || "",
+        provider: row.provider || "",
+        transport: row.transport || "http",
+        project_dir: row.project_dir || "",
+        project_id: row.project_id || "",
+        user_id: Number(row.user_id) || 0,
+        request: row.request === false ? false : true,
+        prompt_tokens: row.prompt_tokens || 0,
+        completion_tokens: row.completion_tokens || 0,
+      });
+      // The assistant answer is the other half of the turn. Only a successful
+      // response passes assistant_text; failed calls store no empty bubble.
+      if (row.assistant_text) {
+        recordChatMessage(row.session_id, conversationId, {
+          role: "assistant",
+          content: row.assistant_text,
+          agent: row.agent || "",
+          model: row.model || "",
+          provider: row.provider || "",
+          tokens: row.completion_tokens || 0,
+          req_id: row.req_id || requestContext.currentId() || "",
+        });
+      }
     }
   } catch (e) {
     log("DEBUG", "REQUEST_LOG_FAIL", { error: e.message });
@@ -14361,6 +14489,12 @@ const handleHttpRequest = async (req, res) => {
     return;
   }
 
+  // ─── CHAT_PROJECT_ROUTE: /chat and /chat/project/:id ────────
+  // Page routes are matched here, before the static file serve, because
+  // /chat/project/:id has no file on disk. The module rejects a project that
+  // does not belong to the signed-in user with 404 so ids stay unprobeable.
+  if (await chatSessionRoutes.handle(adminApiContext(), req, res, url, method)) return;
+
   // ─── UI-1: graceful static serve for public/ pages ──────────
   // Any request matching a file in public/ is served from there, except
   // admin.html: the panel route owns it so the session cookie is always set.
@@ -14424,6 +14558,7 @@ const handleHttpRequest = async (req, res) => {
       jsonResponse(res, 200, {
         healthy: true,
         instance_id: INSTANCE_ID,
+        entry: __filename,
         version: DOMAIN_CFG.version,
         domain: requestDomain,
         serverType: DOMAIN_CFG.type,
@@ -14488,8 +14623,6 @@ const handleHttpRequest = async (req, res) => {
           port: PORT,
           uds_port: UDS_PORT,
           grpc_port: parseInt(process.env.GRPC_PORT || DEFAULTS.GRPC_PORT, 10),
-          bridge_port: parseInt(process.env.BRIDGE_PORT || DEFAULTS.BRIDGE_PORT, 10),
-          ollama_base: process.env.OLLAMA_BASE || "",
         },
       });
       return;
@@ -14731,10 +14864,10 @@ const handleHttpRequest = async (req, res) => {
       return;
     }
 
-    // ─── GET /api/v0/models ──────────────────────────────────
+    // ─── GET /v1/models ──────────────────────────────────
     // JetBrains/IDE clients call this endpoint for model discovery.
     // Returns REAL provider model names so IDE can list and select them.
-    if (url === "/api/v0/models" && method === "GET") {
+    if (url === "/v1/models" && method === "GET") {
       const allModels = [];
 
       // 1. Add real provider models (what JetBrains needs to see)
@@ -14791,6 +14924,70 @@ const handleHttpRequest = async (req, res) => {
         providers: Object.keys(PROVIDER_CONFIG).length,
       });
       jsonResponse(res, 200, { object: "list", data: allModels });
+      return;
+    }
+
+    // ── GET /api/v0/models ──────────────────────────────────
+    // LM Studio's REST dialect. LM Studio clients and provider/llamacpp.js
+    // (which falls back to this path when /v1/models answers 404) expect the
+    // envelope { object: "list", data: [{ id, object: "model", ... }] }.
+    // Serve the real provider catalog so discovery matches what this gateway
+    // can actually answer. arch / quantization / max_context_length are
+    // omitted on purpose: this process does not know them, and inventing model
+    // metadata would be a false capability claim.
+    if (url === "/api/v0/models" && method === "GET") {
+      const v0Models = [];
+      for (const [providerId, p] of Object.entries(PROVIDER_CONFIG)) {
+        if (p.enabled === false) continue;
+        if (p.models.length === 0) {
+          // A dynamic provider with no loaded model advertises nothing rather
+          // than a wildcard placeholder it cannot serve.
+          if (p.dynamicModels) continue;
+          v0Models.push({
+            id: providerId + ":default",
+            object: "model",
+            created: Math.floor(Date.now() / 1000),
+            owned_by: p.name,
+            publisher: p.name,
+            provider: providerId,
+            providerName: p.name,
+            apiModel: "*",
+            free: isFreeCatalogEntry(providerId + ":default", "*", p.name),
+            ...udsModelFields(),
+          });
+        } else {
+          for (const m of p.models) {
+            const publicName = getModelName(m);
+            const apiModel = getApiModelName(m);
+            v0Models.push({
+              id: publicName,
+              object: "model",
+              created: Math.floor(Date.now() / 1000),
+              owned_by: p.name,
+              publisher: p.name,
+              provider: providerId,
+              providerName: p.name,
+              apiModel,
+              free: isFreeCatalogEntry(publicName, apiModel, p.name),
+              ...udsModelFields(),
+            });
+          }
+        }
+      }
+      log("INFO", "REQUEST", {
+        method,
+        url,
+        status: 200,
+        elapsed: Date.now() - startTime,
+        model_count: v0Models.length,
+        providers: Object.keys(PROVIDER_CONFIG).length,
+      });
+      jsonResponse(res, 200, {
+        object: "list",
+        data: v0Models,
+        total_providers: Object.keys(PROVIDER_CONFIG).length,
+        total_models: v0Models.length,
+      });
       return;
     }
 
@@ -14865,6 +15062,9 @@ const handleHttpRequest = async (req, res) => {
         total_requests: STATS.totalRequests,
         active_connections: mcpActiveConnections,
         connected_clients: Array.from(mcpClients.values()),
+        // Durable registry: survives restarts and carries the editor verdict.
+        db_clients: clientRegistry.list(MODELS_DB, 50),
+        identity_summary: clientRegistry.summary(MODELS_DB),
         tools: Object.keys(MCP_TOOLS).length,
         server_url: "http://localhost:" + PORT + "/mcp",
         protocol: "JSON-RPC 2.0",
@@ -15156,6 +15356,173 @@ const handleHttpRequest = async (req, res) => {
       jsonResponse(res, 200, { ok: true, tool: b.tool, enabled: b.enabled });
       return;
     }
+    // ─── Session → conversation admin API (POST, panel session required) ──
+    // POST /api/admin/sessions           — list sessions + conversation counts
+    // POST /api/admin/sessions/conversations {session_id} — conversations
+    // POST /api/admin/sessions/delete    {session_id, confirm:true}
+    // POST /api/admin/conversations/delete {session_id, conversation_id}
+    const isSessionListRoute =
+      url === "/api/admin/sessions" || url === "/api/admin/sessions/list";
+    if (
+      isSessionListRoute ||
+      url === "/api/admin/sessions/conversations" ||
+      url === "/api/admin/sessions/messages" ||
+      url === "/api/admin/sessions/delete" ||
+      url === "/api/admin/conversations/delete"
+    ) {
+      if (method !== "POST") {
+        jsonResponse(res, 405, { error: "POST required" });
+        return;
+      }
+      if (!adminRouteAuthorized(req)) {
+        jsonResponse(res, 401, {
+          error: "Unauthorized: ADMIN_TOKEN and panel session required",
+        });
+        return;
+      }
+      let body = {};
+      try {
+        const raw = await readBody(req);
+        body = raw ? JSON.parse(raw) : {};
+      } catch (_) {
+        jsonResponse(res, 400, { error: "Invalid JSON" });
+        return;
+      }
+      if (isSessionListRoute) {
+        const limit = Math.max(1, Math.min(Number(body.limit) || 100, 500));
+        const sessions = sessionConversationStore.listSessions(MODELS_DB, limit);
+        jsonResponse(res, 200, {
+          ok: true,
+          generated_at: new Date().toISOString(),
+          source: "sqlite:session_conversations",
+          active: cleanExpired().length,
+          count: sessions.length,
+          sessions,
+        });
+        return;
+      }
+      if (url === "/api/admin/sessions/messages") {
+        const sessionId = String(body.session_id || "").trim().slice(0, 200);
+        const conversationId = String(body.conversation_id || "")
+          .trim()
+          .slice(0, 200);
+        if (!sessionId || !conversationId) {
+          jsonResponse(res, 400, {
+            error: "session_id and conversation_id required",
+          });
+          return;
+        }
+        const page = sessionMessageStore.list(MODELS_DB, {
+          session_id: sessionId,
+          conversation_id: conversationId,
+          limit: Number(body.limit) || 10,
+          before_id: Number(body.before_id) || 0,
+        });
+        jsonResponse(res, 200, {
+          ok: true,
+          session_id: sessionId,
+          conversation_id: conversationId,
+          limit: Math.min(Math.max(Number(body.limit) || 10, 1), 100),
+          messages: page.messages,
+          has_more: page.has_more,
+          next_before_id: page.next_before_id,
+        });
+        return;
+      }
+      if (url === "/api/admin/sessions/conversations") {
+        const sessionId = String(body.session_id || "").trim().slice(0, 200);
+        if (!sessionId) {
+          jsonResponse(res, 400, { error: "session_id required" });
+          return;
+        }
+        let session = null;
+        try {
+          session = sessionLogStore.get(MODELS_DB, sessionId);
+        } catch (_) {}
+        if (session && session.user_id) {
+          try {
+            const owner = userRowById(session.user_id);
+            if (owner) {
+              session.user_name = owner.name || "";
+              session.user_email = owner.email || "";
+            }
+          } catch (_) {}
+        }
+        const conversations = sessionConversationStore.listForSession(
+          MODELS_DB,
+          sessionId,
+        );
+        jsonResponse(res, 200, {
+          ok: true,
+          session_id: sessionId,
+          session,
+          conversation_count: conversations.length,
+          conversations,
+        });
+        return;
+      }
+      if (url === "/api/admin/sessions/delete") {
+        const sessionId = String(body.session_id || "").trim().slice(0, 200);
+        if (!sessionId) {
+          jsonResponse(res, 400, { error: "session_id required" });
+          return;
+        }
+        if (body.confirm !== true) {
+          jsonResponse(res, 400, {
+            error: "confirm:true required to delete a session",
+          });
+          return;
+        }
+        const deleted = sessionConversationStore.deleteSession(
+          MODELS_DB,
+          sessionId,
+        );
+        if (!deleted) {
+          jsonResponse(res, 500, { error: "delete failed" });
+          return;
+        }
+        deleted.messages = sessionMessageStore.deleteForSession(MODELS_DB, sessionId);
+        try {
+          activeSessions.delete(sessionId);
+          sessionDirs.delete(sessionId);
+        } catch (_) {}
+        log("INFO", "ADMIN_SESSION_DELETE", {
+          session: sessionId.slice(0, 24),
+          conversations: deleted.conversations,
+          requests: deleted.requests,
+        });
+        jsonResponse(res, 200, { ok: true, deleted });
+        return;
+      }
+      const sessionId = String(body.session_id || "").trim().slice(0, 200);
+      const conversationId = String(body.conversation_id || "")
+        .trim()
+        .slice(0, 200);
+      if (!sessionId || !conversationId) {
+        jsonResponse(res, 400, {
+          error: "session_id and conversation_id required",
+        });
+        return;
+      }
+      const removed = sessionConversationStore.deleteConversation(
+        MODELS_DB,
+        sessionId,
+        conversationId,
+      );
+      const removedMessages = sessionMessageStore.deleteForConversation(
+        MODELS_DB,
+        sessionId,
+        conversationId,
+      );
+      log("INFO", "ADMIN_CONVERSATION_DELETE", {
+        session: sessionId.slice(0, 24),
+        conversation: conversationId.slice(0, 24),
+        removed,
+        messages: removedMessages,
+      });
+      jsonResponse(res, 200, { ok: true, removed, removed_messages: removedMessages });
+      return;
+    }
     // ─── GET /api/admin/session-log — SQLite session/request history ──
     if (url === "/api/admin/session-log" && method === "GET") {
       if (!adminRouteAuthorized(req)) {
@@ -15444,7 +15811,7 @@ const handleHttpRequest = async (req, res) => {
       }
       jsonResponse(res, 200, {
         normalizer: "Haq Mawla Universal Response Normalizer",
-        version: "1.0.0",
+        version: "3.2.1",
         providers: Object.entries(PROVIDER_CONFIG).map(([id, p]) => ({
           id,
           name: p.name || id,
@@ -15705,6 +16072,23 @@ const handleHttpRequest = async (req, res) => {
     // the name travels in X-File-Name, the type in Content-Type. Storage is
     // <project>/.zombie/uploads/<sha256>.<ext> with a JSON sidecar.
     if (url === "/api/chat/upload" && method === "POST") {
+      // Same browser rule as completion: the web chat may not upload while
+      // signed out. Native clients authenticate with an API key.
+      const uploadAuth = authFromRequest(req);
+      if (
+        (req.headers.origin || req.headers["sec-fetch-site"]) &&
+        uploadAuth.ok !== true
+      ) {
+        log("WARN", "BROWSER_CHAT_AUTH_REQUIRED", {
+          path: url,
+          reason: (uploadAuth && uploadAuth.reason) || "no session",
+        });
+        jsonResponse(res, 401, {
+          error: "BROWSER_CHAT_AUTH_REQUIRED",
+          message: "Unauthorized: sign in before using chat",
+        });
+        return;
+      }
       const maxBytes = sizeBudget.limit("ATTACHMENT_MAX_BYTES");
       const declared = parseInt(req.headers["content-length"] || "0", 10);
       if (Number.isFinite(declared) && declared > maxBytes) {
@@ -15988,6 +16372,7 @@ const handleHttpRequest = async (req, res) => {
       // Project-bound execution: the browser picks a project row and sends
       // X-Project-Id. The workspace is bound to THIS request's session, never
       // to the process-global fallback (handover 4.5).
+      let boundProjectId = "";
       const projectHeader = String(req.headers["x-project-id"] || "").trim();
       if (projectHeader) {
         const projectRow = projectsStore.get(MODELS_DB, projectHeader);
@@ -16039,6 +16424,7 @@ const handleHttpRequest = async (req, res) => {
           return;
         }
         sessionDirs.set(boundSessionId, projectRow.path);
+        boundProjectId = projectRow.id;
         recordSessionTouch(boundSessionId, {
           editor: "browser",
           agent: parsed.model || "mission",
@@ -16048,6 +16434,7 @@ const handleHttpRequest = async (req, res) => {
           workspace_id: sessionRegistry.workingDirIdFor(projectRow.path),
           transport: "http",
           user_id: Number(projectRow.user_id) || 0,
+          project_id: projectRow.id,
           agent_id: parsed.model || "mission",
         });
         watchWorkspaceForContext(projectRow.path);
@@ -16309,6 +16696,7 @@ const handleHttpRequest = async (req, res) => {
         client_version:
           req.headers["x-client-version"] || parsed.client_version || "",
         session_source: "api",
+        project_id: boundProjectId,
       };
 
       // ── PHASE B: optional API auth (Bearer session token or X-API-Key) ──
@@ -16347,7 +16735,32 @@ const handleHttpRequest = async (req, res) => {
           return;
         }
         // Bump usage counter (per authenticated request = 1 unit)
-        bumpUserUsage(auth.user);
+        // Pass the scalar row id: bumpUserUsage binds it as the second SQLite
+        // parameter, and an object throws "cannot be bound to SQLite parameter 2".
+        bumpUserUsage(auth.user.id);
+      }
+
+      // BROWSER_CHAT_AUTH_REQUIRED: a browser-origin completion must carry a
+      // valid session (cookie, Bearer session token or user API key). Native
+      // clients keep their explicit API-key contract; an unauthenticated
+      // browser call is the exact bypass this gate closes.
+      const browserOrigin = String(req.headers.origin || "").trim();
+      const browserFetchSite = String(req.headers["sec-fetch-site"] || "").trim();
+      if ((browserOrigin || browserFetchSite) && auth.ok !== true) {
+        log("WARN", "BROWSER_CHAT_AUTH_REQUIRED", {
+          path: url,
+          origin: browserOrigin,
+          fetch_site: browserFetchSite,
+          reason: (auth && auth.reason) || "no session",
+        });
+        jsonResponse(res, 401, {
+          error: {
+            message: "Unauthorized: sign in before using chat",
+            type: "invalid_request_error",
+            code: "BROWSER_CHAT_AUTH_REQUIRED",
+          },
+        });
+        return;
       }
 
       // Get or create session
@@ -16394,6 +16807,53 @@ const handleHttpRequest = async (req, res) => {
         if (existing) {
           existing.metadata = { ...(existing.metadata || {}), ...sessionMeta };
           activeSessions.set(sessionId, existing);
+        }
+      }
+
+      // Session → conversation mapping. A conversation is a thread inside the
+      // transport session; the client may name it, otherwise the session's own
+      // conversation id is used. Register it before the request is accepted so
+      // the admin page can show it even if the provider then fails.
+      const conversationId = resolveConversationId(req, parsed, sessionId);
+      recordConversationTouch(sessionId, {
+        conversation_id: conversationId,
+        editor: clientIdentity.editor,
+        client_id: getSession(sessionId)?.client_id || "",
+        agent_id:
+          sessionMeta.agent_id ||
+          parsed.agent_id ||
+          parsed.agent ||
+          parsed.editor ||
+          "",
+        agent: parsed.agent || "",
+        model: model || "",
+        provider: "",
+        transport: "http",
+        project_dir: getSession(sessionId)?.working_dir || "",
+        project_id: boundProjectId,
+        user_id: auth.ok === true && auth.user ? auth.user.id : 0,
+        message_count: Array.isArray(messages) ? messages.length : 0,
+        request: false,
+      });
+      // Persist the newest user turn. Clients resend the whole history, so only
+      // the last user message is new for this request.
+      if (Array.isArray(messages)) {
+        const lastUser = [...messages]
+          .reverse()
+          .find((m) => m && m.role === "user");
+        if (lastUser) {
+          recordChatMessage(sessionId, conversationId, {
+            role: "user",
+            content: lastUser.content,
+            agent:
+              sessionMeta.agent_id ||
+              parsed.agent_id ||
+              parsed.agent ||
+              parsed.editor ||
+              "",
+            model: model || "",
+            req_id: requestContext.currentId() || "",
+          });
         }
       }
 
@@ -16601,6 +17061,7 @@ const handleHttpRequest = async (req, res) => {
           recordRequestLog({
             path: "/v1/chat/completions",
             session_id: sessionId,
+            conversation_id: conversationId,
             editor: parsed.editor || "mission",
             agent: "mission",
             model: "mission",
@@ -16610,6 +17071,7 @@ const handleHttpRequest = async (req, res) => {
               typeof startTime === "number" ? Date.now() - startTime : 0,
             prompt_tokens: Math.ceil(JSON.stringify(messages).length / 4),
             completion_tokens: Math.ceil(String(finalCombined || "").length / 4),
+            assistant_text: finalCombined,
           });
           recordSessionTouch(sessionId, {
             agent: "mission",
@@ -16667,6 +17129,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
+          conversation_id: conversationId,
           editor: parsed.editor || "mission",
           agent: "mission",
           model: "mission",
@@ -16676,6 +17139,7 @@ const handleHttpRequest = async (req, res) => {
             typeof startTime === "number" ? Date.now() - startTime : 0,
           prompt_tokens: Math.ceil(JSON.stringify(messages).length / 4),
           completion_tokens: Math.ceil(String(cleanCombined || "").length / 4),
+          assistant_text: cleanCombined,
         });
         recordSessionTouch(sessionId, {
           agent: "mission",
@@ -16930,13 +17394,17 @@ const handleHttpRequest = async (req, res) => {
         // Provider fallback keeps the requested model. A Smart Route attempt
         // list carries a different model per entry, so one group can switch
         // both model and provider on a rate limit or upstream failure.
-        const attempts = smartGroup
-          ? smartAttempts
-          : keyedProviders.map((candidate) => ({
-              model,
-              candidate,
-              providerId: candidate.providerId,
-            }));
+        const attempts = mediaRouting.orderAttemptsForMedia(
+          smartGroup
+            ? smartAttempts
+            : keyedProviders.map((candidate) => ({
+                model,
+                candidate,
+                providerId: candidate.providerId,
+              })),
+          messages,
+          providerRegistry.capabilitiesFor,
+        );
         if (!attempts.length) {
           const allLimited =
             smartGroup &&
@@ -17051,7 +17519,9 @@ const handleHttpRequest = async (req, res) => {
           recordRequestLog({
             path: "/v1/chat/completions",
             session_id: sessionId,
+            conversation_id: conversationId,
             editor: clientIdentity.editor,
+            agent: sessionMeta.agent_id || parsed.agent_id || parsed.agent || "",
             model,
             provider: usedProvider || null,
             status: 502,
@@ -17068,7 +17538,9 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
+          conversation_id: conversationId,
           editor: clientIdentity.editor,
+          agent: sessionMeta.agent_id || parsed.agent_id || parsed.agent || "",
           model: usedModel || model,
           provider: usedProvider,
           status: 200,
@@ -17078,6 +17550,7 @@ const handleHttpRequest = async (req, res) => {
           completion_tokens: Math.ceil(
             String((proxyResult && proxyResult.content) || "").length / 4,
           ),
+          assistant_text: (proxyResult && proxyResult.content) || "",
         });
         recordSessionTouch(sessionId, {
           model: usedModel || model,
@@ -17465,6 +17938,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
+          conversation_id: conversationId,
           editor: clientIdentity.editor,
           agent: agent.id,
           model: _finModel,
@@ -17475,6 +17949,7 @@ const handleHttpRequest = async (req, res) => {
           elapsed_ms: _finMs,
           prompt_tokens: Math.ceil(JSON.stringify(messages).length / 4),
           completion_tokens: Math.ceil(String(fullContent || "").length / 4),
+          assistant_text: fullContent || "",
         });
         recordSessionTouch(sessionId, {
           agent: agent.id,
@@ -17520,6 +17995,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
+          conversation_id: conversationId,
           editor: clientIdentity.editor,
           agent: agentId,
           model: _model,
@@ -17559,6 +18035,7 @@ const handleHttpRequest = async (req, res) => {
         recordRequestLog({
           path: "/v1/chat/completions",
           session_id: sessionId,
+          conversation_id: conversationId,
           editor: clientIdentity.editor,
           agent: agentId,
           model: _model,
@@ -17571,6 +18048,7 @@ const handleHttpRequest = async (req, res) => {
           completion_tokens: Math.ceil(
             String((singleResult && singleResult.content) || "").length / 4,
           ),
+          assistant_text: (singleResult && singleResult.content) || "",
         });
         recordSessionTouch(sessionId, {
           agent: agentId,
@@ -17868,7 +18346,7 @@ const handleHttpRequest = async (req, res) => {
         });
         return;
       }
-      const session = issueUserSession(user, req);
+      const session = issueUserSession(user, req, p.device_info);
       log("INFO", "AUTH_LOGIN_OK", { user: user.name, admin: !!limitCheck.admin });
       jsonResponseCookie(res, 200, {
         ok: true,
@@ -17943,7 +18421,7 @@ const handleHttpRequest = async (req, res) => {
         });
         return;
       }
-      const session = issueUserSession(user, req);
+      const session = issueUserSession(user, req, p.device_info);
       log("INFO", "AUTH_VERIFY_OK", { user: user.name, admin: !!limitCheck.admin });
       jsonResponseCookie(res, 200, {
         ok: true,
@@ -18052,9 +18530,11 @@ const handleHttpRequest = async (req, res) => {
                 token_limit, valid_days, token_used, expires_at, created_at, updated_at,
                 (SELECT COUNT(*) FROM sessions s WHERE s.user_id = users.id) AS session_count,
                 (SELECT COUNT(*) FROM sessions s WHERE s.user_id = users.id AND s.expires_at > ?) AS active_session_count,
+                (SELECT COUNT(*) FROM session_log sl WHERE sl.user_id = users.id) AS mcp_session_count,
+                (SELECT COUNT(*) FROM session_log sl WHERE sl.user_id = users.id AND COALESCE(sl.last_active, sl.last_seen, 0) > ?) AS mcp_active_session_count,
                 (CASE WHEN api_key_enc IS NOT NULL AND api_key_enc <> '' THEN 1 ELSE 0 END) AS key_copyable
          FROM users ORDER BY id ASC`,
-      ).all(Date.now());
+      ).all(Date.now(), Date.now());
       const users = rows.map((row) => {
         const admin = usersAuth.isAdminUser(row);
         return Object.assign({}, row, {
@@ -18695,7 +19175,7 @@ const handleHttpRequest = async (req, res) => {
           });
           return;
         }
-        bumpUserUsage(mAuth.user);
+        bumpUserUsage(mAuth.user.id);
       }
 
       // Project-bound mission execution: same X-Project-Id contract as the
@@ -19027,15 +19507,41 @@ const handleHttpRequest = async (req, res) => {
     }
 
     // ─── GET /api/admin/mcp-connections ──────────────────────
-    // MCP client connections and tool usage
+    // MCP client connections and tool usage.
+    //
+    // A registry row is not a connection. Only a session id still bound in
+    // this process (mcpRegistrySessions) is a live transport; every other row
+    // is history from an earlier run or a client that died without DELETE.
+    // The panel reads `live` per row so it can stop calling all of them
+    // "connected" — that label was the bug the operator reported.
     if (url === "/api/admin/mcp-connections" && method === "GET") {
       if (!adminRouteAuthorized(req)) {
         jsonResponse(res, 401, { error: "Unauthorized: ADMIN_TOKEN and panel session required" });
         return;
       }
+      const liveSessionIds = new Set(mcpRegistrySessions.keys());
+      const clientRows = Array.from(mcpClients.values()).map((client) => {
+        const sessionId = String((client && client.session_id) || "");
+        const lastSeenMs = client && client.last_seen ? Date.parse(client.last_seen) : NaN;
+        return Object.assign({}, client, {
+          live: Boolean(sessionId) && liveSessionIds.has(sessionId),
+          last_seen_age_ms: Number.isFinite(lastSeenMs)
+            ? Math.max(0, Date.now() - lastSeenMs)
+            : null,
+        });
+      });
+      const liveClients = clientRows.filter((client) => client.live);
       jsonResponse(res, 200, {
         activeConnections: mcpActiveConnections,
-        clients: Array.from(mcpClients.values()),
+        // Truthful count: transports open in this process right now.
+        live_connections: liveClients.length,
+        live_clients: liveClients.map((client) => client.name),
+        live_session_ids: Array.from(liveSessionIds),
+        clients: clientRows,
+        // Durable view: what SQLite remembers, including closed rows, so the
+        // panel can show a stored connection after its session is gone.
+        db_clients: clientRegistry.list(MODELS_DB, 50),
+        identity_summary: clientRegistry.summary(MODELS_DB),
         tools: Object.keys(MCP_TOOLS).map((name) => ({
           name,
           usage: STATS.toolUsage[name] || {
@@ -19200,10 +19706,23 @@ const handleHttpRequest = async (req, res) => {
         log("WARN", "MCP_SESSION_REGISTRY_CLOSE_FAILED", { error: e.message });
       }
 
+      // Durable client registry: the connection row becomes closed in SQLite,
+      // so the active count and the panel follow the real lifecycle instead of
+      // remembering a client that was already terminated.
+      let ledgerClosed = 0;
+      try {
+        ledgerClosed = clientRegistry.closeSession(MODELS_DB, sessionId);
+      } catch (ledgerError) {
+        log("WARN", "CLIENT_REGISTRY_CLOSE_FAILED", { error: ledgerError.message });
+      }
+      if (ledgerClosed > 0) registryClosed = true;
+      mcpRegistrySessions.delete(sessionId);
+
       log("INFO", "MCP_SESSION_TERMINATED", {
         session: sessionId.slice(0, 24),
         clients_removed: removed,
         registry_closed: registryClosed,
+        ledger_closed: ledgerClosed,
         remaining_clients: mcpClients.size,
         active_connections: mcpActiveConnections,
       });

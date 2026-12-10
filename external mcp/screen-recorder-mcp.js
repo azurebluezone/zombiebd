@@ -365,7 +365,7 @@ const { id, method, params } = request;
       result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "screen-recorder-mcp", version: "1.0.0" }
+        serverInfo: { name: "screen-recorder-mcp", version: "3.2.1" }
       }
     });
   }

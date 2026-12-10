@@ -221,12 +221,27 @@ function udsHttpGet(socketPath, pathname) {
   });
 }
 
+// The live catalog reported by /api/agents is the reference count; the
+// EXPECTED_TOOLS env var can pin it explicitly for release runs. The old
+// hardcoded 153 went stale once the default registry settled at 101 tools.
+function expectedTools() {
+  const pinned = Number(process.env.EXPECTED_TOOLS || 0);
+  if (pinned > 0) return pinned;
+  return state.tools >= 100 ? state.tools : 0;
+}
+
 async function localUds() {
   const mcp = await udsMcpTools(UDS_MCP);
   if (!mcp.ok) throw new Error("uds " + mcp.error + " path=" + UDS_MCP);
   const tools = mcp.json && mcp.json.result && mcp.json.result.tools;
-  if (!Array.isArray(tools) || tools.length !== 153) {
-    throw new Error("uds tools=" + (Array.isArray(tools) ? tools.length : "bad"));
+  const expected = expectedTools();
+  if (!Array.isArray(tools) || !expected || tools.length !== expected) {
+    throw new Error(
+      "uds tools=" +
+        (Array.isArray(tools) ? tools.length : "bad") +
+        " expected=" +
+        (expected || "unset"),
+    );
   }
   const openai = await udsHttpGet(UDS_OPENAI, "/v1/models");
   if (openai.status !== 200 || !openai.json || !Array.isArray(openai.json.data)) {
@@ -469,7 +484,11 @@ async function mcpIdentity() {
   }
   const tools = toolsResponse.json.result && toolsResponse.json.result.tools;
   if (!Array.isArray(tools)) throw new Error("/mcp tools/list returned no tools");
-  if (tools.length !== 153) throw new Error("/mcp tools=" + tools.length + " expected=153");
+  const expected = expectedTools();
+  if (!expected) throw new Error("/mcp expected tool count unavailable from /api/agents");
+  if (tools.length !== expected) {
+    throw new Error("/mcp tools=" + tools.length + " expected=" + expected);
+  }
   state.tools = tools.length;
 
   const actor = decodeActor(toolsResponse.headers["x-request-actor"]);

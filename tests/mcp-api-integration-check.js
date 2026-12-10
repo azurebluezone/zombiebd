@@ -74,13 +74,13 @@ async function main() {
 
   await check("detectEditor identifies all six editors and returns null otherwise", () => {
     const cases = [
-      [{ name: "opencode", version: "1.0.0" }, "opencode"],
+      [{ name: "opencode", version: "3.2.1" }, "opencode"],
       [{ name: "Hermes Agent", version: "0.4.2" }, "hermes-vscode"],
       [{ name: "Cursor", version: "0.48.0" }, "cursor"],
       [{ name: "Plot", version: "1.2.0" }, "plot"],
       [{ name: "JetBrains IDE", version: "2025.2" }, "jetbrains"],
       [{ name: "IntelliJ IDEA", version: "2025.2" }, "jetbrains"],
-      [{ name: "Windsurf", version: "1.0.0" }, "windsurf"],
+      [{ name: "Windsurf", version: "3.2.1" }, "windsurf"],
     ];
     for (const [info, expected] of cases) {
       const editor = mcp.detectEditor(info);
@@ -316,7 +316,7 @@ async function main() {
           method: "initialize",
           params: {
             protocolVersion: "2025-03-26",
-            clientInfo: { name: "OpenCode", version: "1.0.0" },
+            clientInfo: { name: "OpenCode", version: "3.2.1" },
             roots: [{ uri: "file://" + ws }],
           },
         }),

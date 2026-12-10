@@ -27,7 +27,7 @@ const {
 } = require(path.join(__dirname, "..", "modules", "skill-parser.js"));
 
 const SERVER_NAME = "zombiecoder-skills";
-const VERSION = "1.0.0";
+const VERSION = "3.2.1";
 
 const TOOL_SPECS = [
   {

@@ -1,6 +1,6 @@
 {
   "name": "mission-barisal-external-mcp",
-  "version": "1.0.0",
+  "version": "3.2.1",
   "description": "Zero-dependency local MCP tool servers for Mission Barisal: OCR, screen recorder, TTS, Facebook Ads and Public APIs. Local servers speak stdio; HTTP mode stays available for standalone use.",
   "private": true,
   "scripts": {

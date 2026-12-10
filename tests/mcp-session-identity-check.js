@@ -183,7 +183,7 @@ async function initialize(ctx, version) {
       method: "initialize",
       params: {
         protocolVersion: version,
-        clientInfo: { name: "zc-e2e-client", version: "1.0.0" },
+        clientInfo: { name: "zc-e2e-client", version: "3.2.1" },
         roots: [],
       },
     }),

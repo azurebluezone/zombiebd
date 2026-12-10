@@ -64,7 +64,7 @@ function seedClients() {
   fs.writeFileSync(CLIENTS, JSON.stringify([
     {
       name: "stale-probe",
-      version: "1.0.0",
+      version: "3.2.1",
       protocolVersion: "2025-06-18",
       connected_at: stale,
       last_seen: stale,
@@ -77,7 +77,7 @@ function seedClients() {
     },
     {
       name: "fresh",
-      version: "1.0.0",
+      version: "3.2.1",
       protocolVersion: "2025-06-18",
       connected_at: fresh,
       last_seen: fresh,
@@ -165,7 +165,7 @@ async function initialize() {
       method: "initialize",
       params: {
         protocolVersion: "2025-06-18",
-        clientInfo: { name: "prune-test", version: "1.0.0" },
+        clientInfo: { name: "prune-test", version: "3.2.1" },
         roots: [{ uri: "file://" + ROOT }],
       },
     }),

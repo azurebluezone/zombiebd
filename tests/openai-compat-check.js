@@ -269,7 +269,7 @@ async function main() {
         method: "initialize",
         params: {
           protocolVersion: "2025-11-25",
-          clientInfo: { name: "openai-compat-check", version: "1.0.0" },
+          clientInfo: { name: "openai-compat-check", version: "3.2.1" },
           capabilities: {},
         },
       },

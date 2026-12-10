@@ -1,1087 +1,656 @@
 <!DOCTYPE html>
-<html lang="bn">
+<html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Mission Barisal — Copilot Interface</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <style>
-:root {
-  --bg: #0d1117;
-  --surface: #161b22;
-  --border: #30363d;
-  --text: #e6edf3;
-  --text-dim: #8b949e;
-  --primary: #58a6ff;
-  --zombie-green: #3fb950;
-  --danger-red: #da3633;
-  --warning-orange: #d29922;
-  --purple: #bc8cff;
-  --chat-bg: #0d1117;
-  --msg-user: #1f6feb33;
-  --msg-ai: #161b22;
-  --hover: #1c2128;
-  --radius: 8px;
-  --sidebar-width: 280px;
-  --header-h: 56px;
-  --font: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans Bengali','Noto Sans',sans-serif;
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZombieCoder</title>
+<meta name="description" content="ZombieCoder is an AI agent gateway for Mission Barisal: one OpenAI-compatible endpoint, MCP tools, agent routing and a session ledger.">
+<link rel="icon" type="image/png" href="/assets/zc/zombiecoder-logo.png">
+<style>
+:root{
+  --navy:#0B1F44;
+  --navy-soft:#122b5c;
+  --blue:#007BFF;
+  --cyan:#00C6FF;
+  --pale:#E6F4FF;
+  --orange:#FF6B35;
+  --ink:#0f172a;
+  --muted:#5b6474;
+  --line:#dde5f1;
+  --paper:#ffffff;
+  --wash:#f4f7fc;
+  --radius:22px;
+  --shadow:0 24px 60px rgba(11,31,68,.12);
+  --font:"Segoe UI","Helvetica Neue",Arial,"Noto Sans Bengali",sans-serif;
+  --mono:"Cascadia Code","SFMono-Regular",Consolas,"Liberation Mono",monospace;
 }
-[data-theme="light"] {
-  --bg: #ffffff;
-  --surface: #f6f8fa;
-  --border: #d0d7de;
-  --text: #1f2328;
-  --text-dim: #656d76;
-  --primary: #0969da;
-  --zombie-green: #1a7f37;
-  --danger-red: #cf222e;
-  --warning-orange: #bf8700;
-  --chat-bg: #ffffff;
-  --msg-user: #ddf4ff;
-  --msg-ai: #f6f8fa;
-  --hover: #f3f4f6;
+html{scroll-behavior:smooth}
+body{
+  margin:0;
+  font-family:var(--font);
+  color:var(--ink);
+  background:
+    radial-gradient(900px 520px at 88% -8%, rgba(0,198,255,.16), transparent 62%),
+    radial-gradient(760px 440px at -6% 18%, rgba(0,123,255,.12), transparent 60%),
+    var(--wash);
+  line-height:1.6;
+  -webkit-font-smoothing:antialiased;
 }
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body {
-  font-family: var(--font);
-  background: var(--bg);
-  color: var(--text);
-  height: 100vh;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
+img{max-width:100%;display:block}
+a{color:inherit;text-decoration:none}
+button{font-family:inherit}
+h1,h2,h3,p{margin:0}
+.wrap{width:min(1180px,92vw);margin-inline:auto}
+.eyebrow{
+  display:inline-flex;align-items:center;gap:8px;
+  font-size:.78rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;
+  color:var(--blue);background:var(--pale);border:1px solid #cbe7ff;
+  padding:8px 14px;border-radius:999px;
 }
-
-/* ═══ HEADER ═══ */
-.header {
-  height: var(--header-h);
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  padding: 0 16px;
-  gap: 12px;
-  z-index: 100;
-  flex-shrink: 0;
+.eyebrow span{width:8px;height:8px;border-radius:50%;background:var(--cyan);box-shadow:0 0 0 4px rgba(0,198,255,.2)}
+.site-header{
+  position:sticky;top:0;z-index:40;
+  backdrop-filter:blur(14px);
+  background:rgba(255,255,255,.84);
+  border-bottom:1px solid rgba(221,229,241,.9);
 }
-.menu-btn { display: none; background: none; border: none; color: var(--text); font-size: 20px; cursor: pointer; padding: 4px 8px; border-radius: 6px; }
-.menu-btn:hover { background: var(--hover); }
-.header-logo { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 16px; }
-.header-logo .badge { font-size: 10px; background: var(--primary); color: #fff; padding: 2px 6px; border-radius: 4px; }
-.header-center { flex: 1; display: flex; align-items: center; gap: 10px; }
-.agent-select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
-.agent-select:focus { outline: 1px solid var(--primary); }
-.header-right { display: flex; align-items: center; gap: 6px; }
-.header-btn { background: none; border: none; color: var(--text-dim); font-size: 16px; cursor: pointer; padding: 6px 8px; border-radius: 6px; position: relative; }
-.header-btn:hover { background: var(--hover); color: var(--text); }
-.server-status { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-dim); }
-.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--zombie-green); }
-.status-dot.offline { background: var(--danger-red); }
-
-/* ═══ LAYOUT ═══ */
-.main-layout { display: flex; flex: 1; overflow: hidden; }
-
-/* ═══ SIDEBAR ═══ */
-.sidebar {
-  width: var(--sidebar-width);
-  background: var(--surface);
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  flex-shrink: 0;
-  overflow: hidden;
+.header-inner{display:flex;align-items:center;justify-content:space-between;gap:22px;padding:14px 0}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand img{width:186px;height:auto}
+.nav{display:flex;align-items:center;gap:26px;font-size:.92rem;font-weight:600;color:#33405a}
+.nav a{padding:6px 0;border-bottom:2px solid transparent}
+.nav a:hover{border-color:var(--blue);color:var(--navy)}
+.header-actions{display:flex;align-items:center;gap:10px}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  padding:11px 20px;border-radius:999px;border:1px solid transparent;
+  font-weight:700;font-size:.92rem;cursor:pointer;
+  transition:transform .18s ease, box-shadow .18s ease, background .18s ease, color .18s ease;
 }
-.sidebar-header { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-.sidebar-header h3 { font-size: 14px; font-weight: 600; }
-.sidebar-actions { display: flex; gap: 4px; }
-.sidebar-btn { background: none; border: none; color: var(--text-dim); cursor: pointer; padding: 4px 6px; border-radius: 4px; font-size: 13px; }
-.sidebar-btn:hover { background: var(--hover); color: var(--text); }
-.new-chat-btn { background: var(--primary); color: #fff; border: none; border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
-.new-chat-btn:hover { opacity: 0.9; }
-.history-list { flex: 1; overflow-y: auto; padding: 8px; }
-.history-item { padding: 10px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
-.history-item:hover { background: var(--hover); }
-.history-item.active { background: var(--primary); color: #fff; }
-.history-item .h-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.history-item .h-del { background: none; border: none; color: inherit; opacity: 0.4; cursor: pointer; font-size: 12px; padding: 2px; border-radius: 3px; }
-.history-item .h-del:hover { opacity: 1; background: rgba(255,255,255,0.2); }
-.sidebar-footer { padding: 12px 16px; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-dim); text-align: center; }
-
-/* ═══ CHAT AREA ═══ */
-.chat-area {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  background: var(--chat-bg);
-  min-width: 0;
+.btn:hover{transform:translateY(-1px)}
+.btn.primary{background:linear-gradient(120deg,var(--blue),var(--cyan));color:#fff;box-shadow:0 12px 26px rgba(0,123,255,.28)}
+.btn.primary:hover{box-shadow:0 16px 32px rgba(0,123,255,.36)}
+.btn.ghost{background:#fff;border-color:var(--line);color:var(--navy)}
+.btn.ghost:hover{border-color:#b9cde8;background:#f8fbff}
+.btn.solid{background:var(--navy);color:#fff;border-color:var(--navy)}
+.btn.big{padding:14px 26px;font-size:1rem}
+.hero{padding:72px 0 54px}
+.hero-grid{display:grid;grid-template-columns:1.06fr .94fr;gap:54px;align-items:center}
+.hero h1{
+  margin:18px 0 18px;
+  font-size:clamp(2.4rem,5.6vw,4.35rem);
+  line-height:1.03;letter-spacing:-.045em;font-weight:800;color:var(--navy);
 }
-.chat-messages {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px 20px;
-  scroll-behavior: smooth;
+.grad{
+  background:linear-gradient(100deg,var(--blue) 6%,var(--cyan) 52%,#12a5ff 92%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
 }
-.welcome-screen {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  text-align: center;
-  padding: 40px;
+.hero p.lead{font-size:1.08rem;color:var(--muted);max-width:56ch}
+.hero-actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}
+.cta,.modal-card,.field input{box-sizing:border-box}
+.hero-note{
+  margin-top:18px;font-size:.86rem;color:#6b7486;
+  border-left:3px solid var(--orange);padding-left:12px;max-width:52ch;
 }
-.welcome-screen .w-icon { font-size: 48px; margin-bottom: 16px; }
-.welcome-screen h2 { font-size: 22px; margin-bottom: 8px; }
-.welcome-screen p { color: var(--text-dim); max-width: 500px; line-height: 1.6; margin-bottom: 24px; }
-.suggestion-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
-.suggestion-chip { background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 8px 16px; font-size: 13px; cursor: pointer; color: var(--text); }
-.suggestion-chip:hover { border-color: var(--primary); color: var(--primary); }
-
-/* messages */
-.message { display: flex; gap: 12px; margin-bottom: 20px; animation: fadeIn 0.3s ease; }
-@keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-.message-avatar { width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; flex-shrink: 0; }
-.user-avatar { background: var(--primary); color: #fff; }
-.ai-avatar { background: var(--purple); color: #fff; }
-.message-content { flex: 1; min-width: 0; }
-.message-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
-.sender-name { font-weight: 600; font-size: 13px; }
-.message-time { font-size: 11px; color: var(--text-dim); }
-.agent-badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--purple); color: #fff; font-weight: 500; }
-.message-text { font-size: 14px; line-height: 1.6; word-wrap: break-word; }
-.message-text p { margin-bottom: 8px; }
-.message-text ul, .message-text ol { margin: 8px 0; padding-left: 20px; }
-.message-text li { margin-bottom: 4px; }
-.message-text code { background: var(--surface); padding: 2px 6px; border-radius: 4px; font-size: 13px; font-family: 'Cascadia Code','Fira Code',monospace; }
-.message-text pre { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 12px 16px; overflow-x: auto; margin: 8px 0; font-size: 13px; }
-.message-text h3 { font-size: 15px; margin: 12px 0 6px; }
-.message-text h4 { font-size: 14px; margin: 10px 0 4px; }
-.message-text blockquote { border-left: 3px solid var(--primary); padding-left: 12px; color: var(--text-dim); margin: 8px 0; }
-
-/* typing */
-.typing-indicator { display: flex; gap: 4px; padding: 8px 0; }
-.typing-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-dim); animation: typingBounce 1.4s infinite; }
-.typing-dot:nth-child(2) { animation-delay: 0.2s; }
-.typing-dot:nth-child(3) { animation-delay: 0.4s; }
-@keyframes typingBounce { 0%,60%,100% { transform: translateY(0); } 30% { transform: translateY(-4px); } }
-
-/* ═══ CHAT INPUT ═══ */
-.chat-input-area {
-  padding: 12px 20px 16px;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
+.hero-visual{position:relative}
+.hero-visual::before{
+  content:"";position:absolute;inset:-22px -18px auto auto;width:150px;height:150px;border-radius:36px;
+  background:linear-gradient(135deg,rgba(0,198,255,.28),rgba(0,123,255,.05));
+  transform:rotate(14deg);z-index:0;
 }
-.input-container {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 8px 12px;
-  transition: border-color 0.2s;
+.terminal{
+  position:relative;z-index:1;background:linear-gradient(150deg,#0b1f44,#0a1630 60%,#071023);
+  border:1px solid rgba(120,180,255,.24);border-radius:24px;box-shadow:0 36px 80px rgba(7,16,35,.42);
+  overflow:hidden;
 }
-.input-container:focus-within { border-color: var(--primary); }
-.chat-input { flex: 1; border: none; background: none; color: var(--text); font-size: 14px; resize: none; outline: none; font-family: var(--font); max-height: 200px; line-height: 1.5; }
-.chat-input::placeholder { color: var(--text-dim); }
-.input-actions { display: flex; align-items: center; gap: 4px; }
-.input-btn { background: none; border: none; color: var(--text-dim); cursor: pointer; padding: 4px 6px; border-radius: 4px; font-size: 16px; }
-.input-btn:hover { color: var(--text); background: var(--hover); }
-.send-btn { background: var(--primary); color: #fff; border: none; border-radius: 8px; padding: 8px 16px; font-size: 14px; cursor: pointer; font-weight: 500; }
-.send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-.send-btn:hover:not(:disabled) { opacity: 0.9; }
-.file-preview { display: flex; align-items: center; gap: 6px; padding: 6px 12px; background: var(--surface); border-radius: 6px; margin-bottom: 8px; font-size: 12px; }
-.file-preview .close { cursor: pointer; color: var(--text-dim); }
-.file-preview .close:hover { color: var(--danger-red); }
-
-/* ═══ SETTINGS MODAL ═══ */
-.modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 999; align-items: center; justify-content: center; backdrop-filter: blur(4px); }
-.modal-overlay.active { display: flex; }
-.modal { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; width: 520px; max-width: 90vw; max-height: 80vh; display: flex; flex-direction: column; }
-.modal-header { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-.modal-header h3 { font-size: 16px; }
-.modal-body { padding: 20px; overflow-y: auto; flex: 1; }
-.modal-footer { padding: 12px 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
-.settings-section { margin-bottom: 20px; }
-.settings-section .section-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-dim); margin-bottom: 12px; }
-.settings-grid { display: grid; gap: 12px; }
-.setting-item { display: flex; flex-direction: column; gap: 4px; }
-.setting-label { font-size: 13px; font-weight: 500; }
-.setting-input { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 13px; font-family: var(--font); }
-.setting-input:focus { outline: 1px solid var(--primary); }
-.setting-input[type="checkbox"] { width: auto; }
-.setting-input[type="range"] { padding: 0; }
-select.setting-input { cursor: pointer; }
-.modal-btn { padding: 8px 16px; border-radius: 6px; border: none; cursor: pointer; font-size: 13px; font-weight: 500; }
-.modal-btn.primary { background: var(--primary); color: #fff; }
-.modal-btn.secondary { background: var(--bg); color: var(--text); border: 1px solid var(--border); }
-.modal-btn:hover { opacity: 0.9; }
-.api-url-container { display: flex; gap: 6px; }
-.api-url-container .setting-input { flex: 1; }
-.test-api-btn { background: var(--zombie-green); color: #fff; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 12px; }
-
-/* ═══ SERVER INFO PANEL ═══ */
-.info-panel { padding: 12px 16px; background: var(--surface); border-top: 1px solid var(--border); display: none; gap: 16px; flex-wrap: wrap; font-size: 12px; }
-.info-panel.active { display: flex; }
-.info-item { display: flex; flex-direction: column; gap: 2px; }
-.info-item .label { color: var(--text-dim); font-size: 11px; }
-.info-item .value { font-weight: 500; }
-
-/* ═══ OVERLAY (mobile) ═══ */
-.overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 50; }
-
-/* ═══ RESPONSIVE ═══ */
-@media (max-width: 768px) {
-  .menu-btn { display: block; }
-  .sidebar { position: fixed; left: -280px; top: var(--header-h); bottom: 0; z-index: 60; transition: left 0.3s ease; }
-  .sidebar.active { left: 0; }
-  .overlay.active { display: block; }
-  .sidebar-header h3 { font-size: 13px; }
-  .header-logo span { display: none; }
-  .modal { width: 100%; max-width: 100vw; max-height: 100vh; border-radius: 0; }
-  .chat-messages { padding: 12px; }
-  .chat-input-area { padding: 8px 12px 12px; }
-  .welcome-screen h2 { font-size: 18px; }
+.terminal-bar{display:flex;align-items:center;gap:8px;padding:14px 18px;border-bottom:1px solid rgba(120,180,255,.16);background:rgba(255,255,255,.03)}
+.dot{width:10px;height:10px;border-radius:50%;background:#27406b}
+.dot.live{background:var(--cyan);box-shadow:0 0 12px rgba(0,198,255,.8)}
+.terminal-title{margin-left:8px;font-family:var(--mono);font-size:.76rem;color:#8ea9d4;letter-spacing:.08em}
+.terminal-body{padding:22px;font-family:var(--mono);font-size:.8rem;color:#cfe2ff}
+.terminal-body .row{display:flex;gap:10px;padding:7px 0;border-bottom:1px dashed rgba(120,180,255,.12)}
+.terminal-body .row:last-child{border-bottom:0}
+.terminal-body .key{color:#7fd8ff;min-width:92px}
+.terminal-body .ok{color:#6ee7b7}
+.terminal-body .warn{color:#ffb27a}
+.terminal-foot{padding:12px 18px;background:rgba(0,198,255,.08);font-family:var(--mono);font-size:.72rem;color:#9fdcff;letter-spacing:.06em}
+.ticker{border-block:1px solid var(--line);background:rgba(255,255,255,.7)}
+.ticker-inner{display:flex;flex-wrap:wrap;gap:12px 30px;justify-content:center;padding:16px 0;font-family:var(--mono);font-size:.74rem;letter-spacing:.16em;text-transform:uppercase;color:#5d7398}
+.section{padding:78px 0}
+.section-head{max-width:720px;margin-bottom:38px}
+.section-head h2{font-size:clamp(1.8rem,3.4vw,2.7rem);line-height:1.1;letter-spacing:-.03em;color:var(--navy);margin:12px 0 12px}
+.section-head p{color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+.card{
+  background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);
+  padding:26px;box-shadow:0 14px 34px rgba(11,31,68,.06);
+  transition:transform .2s ease, box-shadow .2s ease, border-color .2s ease;
 }
-
-/* ═══ SCROLLBAR ═══ */
-::-webkit-scrollbar { width: 6px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: var(--text-dim); }
+.card:hover{transform:translateY(-4px);box-shadow:var(--shadow);border-color:#c7dcf5}
+.card-mark{
+  width:46px;height:46px;border-radius:14px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,var(--pale),#fff);border:1px solid #cfe8ff;color:var(--blue);
+  font-family:var(--mono);font-weight:700;font-size:.82rem;margin-bottom:18px;
+}
+.card h3{font-size:1.12rem;color:var(--navy);margin-bottom:8px}
+.card p{font-size:.94rem;color:var(--muted)}
+.card ul{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:7px}
+.card li{font-size:.86rem;color:#44506a;padding-left:16px;position:relative}
+.card li::before{content:"";position:absolute;left:0;top:.62em;width:6px;height:6px;border-radius:2px;background:var(--cyan)}
+.access{background:linear-gradient(180deg,rgba(230,244,255,.5),rgba(255,255,255,.2))}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.step{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:26px;position:relative;overflow:hidden}
+.step-num{font-family:var(--mono);font-size:.78rem;font-weight:700;letter-spacing:.14em;color:var(--blue)}
+.step h3{margin:10px 0 8px;font-size:1.06rem;color:var(--navy)}
+.step p{font-size:.92rem;color:var(--muted)}
+.step .pill{display:inline-block;margin-top:14px;font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:6px 10px;border-radius:999px}
+.pill.wait{background:#fff3e8;color:#a34a1f;border:1px solid #ffd2b8}
+.pill.go{background:#e8f8ff;color:#05638f;border:1px solid #bde9ff}
+.agents-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.agent{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 16px;
+  font-size:.9rem;font-weight:600;color:var(--navy);
+}
+.agent small{font-family:var(--mono);font-size:.68rem;color:#7a879e;font-weight:400;letter-spacing:.04em}
+.cta{
+  margin:20px auto 70px;width:min(1180px,92vw);
+  background:
+    radial-gradient(640px 260px at 12% 0%, rgba(0,198,255,.24), transparent 66%),
+    linear-gradient(130deg,#0b1f44,#102c61 58%,#0a1a3c);
+  border-radius:30px;padding:44px;display:flex;align-items:center;justify-content:space-between;gap:28px;
+  color:#fff;box-shadow:0 30px 70px rgba(11,31,68,.28);
+}
+.cta h2{font-size:clamp(1.6rem,3vw,2.3rem);line-height:1.12;letter-spacing:-.02em}
+.cta p{color:#b9cde8;margin-top:10px;max-width:56ch}
+.cta-actions{display:flex;flex-wrap:wrap;gap:10px;flex:none}
+.cta .btn.primary{background:#fff;color:var(--navy);box-shadow:none}
+.cta .btn.ghost{background:transparent;border-color:rgba(255,255,255,.35);color:#fff}
+.site-footer{border-top:1px solid var(--line);background:#fff}
+.footer-inner{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:26px 0;flex-wrap:wrap}
+.footer-brand{display:flex;align-items:center;gap:10px;font-weight:700;color:var(--navy)}
+.footer-brand img{width:132px}
+.footer-note{font-size:.82rem;color:#6b7486}
+.footer-links{display:flex;gap:16px;font-size:.84rem;color:#44506a}
+.modal{
+  position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;
+  padding:20px;background:rgba(7,16,35,.58);backdrop-filter:blur(6px);
+}
+.modal[hidden]{display:none}
+.modal-card{
+  width:min(460px,100%);background:#fff;border-radius:24px;padding:30px;
+  box-shadow:0 40px 90px rgba(4,12,30,.4);border:1px solid #e3ecf9;
+  animation:pop .22s ease both;
+}
+@keyframes pop{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+.modal-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.modal-card h2{font-size:1.5rem;color:var(--navy);letter-spacing:-.02em}
+.modal-card .sub{font-size:.88rem;color:var(--muted);margin-top:6px}
+.modal-close{
+  background:#f2f6fc;border:1px solid var(--line);color:#44506a;border-radius:999px;
+  font-size:.76rem;font-weight:700;padding:6px 12px;cursor:pointer;
+}
+.field{display:block;margin-top:16px}
+.field span{display:block;font-size:.8rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#516079;margin-bottom:6px}
+.field input{
+  width:100%;padding:12px 14px;border-radius:12px;border:1px solid #d5e2f3;background:#f9fbff;
+  font-size:.95rem;color:var(--ink);outline:none;
+}
+.field input:focus{border-color:var(--blue);box-shadow:0 0 0 4px rgba(0,123,255,.13);background:#fff}
+.modal-card form .btn{width:100%;margin-top:18px}
+.form-msg{min-height:20px;margin-top:12px;font-size:.84rem;color:#44506a}
+.form-msg.error{color:#b42318}
+.form-msg.ok{color:#067647}
+.switch-line{margin-top:16px;font-size:.86rem;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.link{background:none;border:0;padding:0;color:var(--blue);font-weight:700;cursor:pointer;font-size:inherit}
+@media (max-width:980px){
+  .hero-grid{grid-template-columns:1fr;gap:34px}
+  .hero{padding-top:52px}
+  .cards,.steps{grid-template-columns:1fr 1fr}
+  .agents-grid{grid-template-columns:1fr 1fr}
+  .cta{flex-direction:column;align-items:flex-start;padding:34px}
+  .nav{display:none}
+}
+@media (max-width:620px){
+  .brand img{width:150px}
+  .header-actions{gap:6px}
+  .btn{padding:10px 14px;font-size:.84rem}
+  .hero h1{font-size:2.6rem}
+  .cards,.steps,.agents-grid{grid-template-columns:1fr}
+  .section{padding:56px 0}
+  .cta{margin-bottom:48px}
+  .footer-inner{flex-direction:column;align-items:flex-start}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  .btn,.card{transition:none}
+  .modal-card{animation:none}
+}
 </style>
 </head>
-<body data-theme="dark">
-
-<!-- ═══ HEADER ═══ -->
-<header class="header">
-  <button class="menu-btn" onclick="toggleSidebar()" title="Menu">&#9776;</button>
-  <div class="header-logo">
-    <span style="font-size:20px;">&#x1F9EE;</span>
-    <span>Mission Barisal</span>
-    <span class="badge">v3</span>
-  </div>
-  <div class="header-center">
-    <select class="agent-select" id="agentSelect"></select>
-  </div>
-  <div class="header-right">
-    <span class="server-status" id="serverStatus">
-      <span class="status-dot" id="statusDot"></span>
-      <span id="statusText">Connecting...</span>
-    </span>
-    <button class="header-btn" onclick="toggleInfo()" title="Server Info">&#x2139;&#xFE0F;</button>
-    <button class="header-btn" onclick="toggleSettings()" title="Settings">&#x2699;&#xFE0F;</button>
-    <button class="header-btn" onclick="toggleTheme()" id="themeBtn" title="Toggle Theme">&#x1F319;</button>
+<body>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="/" aria-label="ZombieCoder home">
+      <img src="/assets/zc/zombiecoder-logo.png" alt="ZombieCoder">
+    </a>
+    <nav class="nav" aria-label="Main">
+      <a href="#platform">Platform</a>
+      <a href="#access">Access</a>
+      <a href="#agents">Agents</a>
+    </nav>
+    <div class="header-actions" id="authActions">
+      <button class="btn ghost" type="button" data-open="login">Log in</button>
+      <button class="btn primary" type="button" data-open="register">Create account</button>
+    </div>
   </div>
 </header>
 
-<!-- ═══ MAIN LAYOUT ═══ -->
-<div class="main-layout">
-  <!-- Sidebar -->
-  <aside class="sidebar" id="sidebar">
-    <div class="sidebar-header">
-      <h3>&#x1F4AC; Chat History</h3>
-      <div class="sidebar-actions">
-        <button class="sidebar-btn" onclick="clearHistory()" title="Clear all">&#x1F5D1;</button>
+<main>
+  <section class="hero wrap">
+    <div class="hero-grid">
+      <div class="hero-copy">
+        <span class="eyebrow"><span></span>AI agent gateway · Mission Barisal</span>
+        <h1>Ship code with a <span class="grad">swarm of agents.</span></h1>
+        <p class="lead">ZombieCoder puts one OpenAI-compatible endpoint in front of coding agents, MCP tools and the models you already trust. One gateway, one session ledger, no key sprawl.</p>
+        <div class="hero-actions">
+          <button class="btn primary big" type="button" data-open="register">Create account</button>
+          <a class="btn ghost big" href="/chat.html">Open chat</a>
+        </div>
+        <p class="hero-note">Accounts start inactive. An admin activates them, then you log in. Chat and project URLs are visible, but sending a message needs an approved account.</p>
       </div>
-    </div>
-    <div class="history-list" id="historyList"></div>
-    <div class="sidebar-footer">
-      <button class="new-chat-btn" onclick="newChat()">+ New Chat</button>
-    </div>
-  </aside>
-  <div class="overlay" id="overlay" onclick="closeSidebar()"></div>
-
-  <!-- Chat Area -->
-  <div class="chat-area">
-    <!-- Info Panel -->
-    <div class="info-panel" id="infoPanel">
-      <div class="info-item"><span class="label">Status</span><span class="value" id="infoStatus">-</span></div>
-      <div class="info-item"><span class="label">Version</span><span class="value" id="infoVersion">-</span></div>
-      <div class="info-item"><span class="label">Domain</span><span class="value" id="infoDomain">-</span></div>
-      <div class="info-item"><span class="label">Agents</span><span class="value" id="infoAgents">-</span></div>
-      <div class="info-item"><span class="label">Models</span><span class="value" id="infoModels">-</span></div>
-      <div class="info-item"><span class="label">UDS</span><span class="value" id="infoUds">-</span></div>
-      <div class="info-item"><span class="label">Uptime</span><span class="value" id="infoUptime">-</span></div>
-    </div>
-
-    <!-- Messages -->
-    <div class="chat-messages" id="chatMessages">
-      <div class="welcome-screen" id="welcomeScreen">
-        <div class="w-icon">&#x1F9EE;</div>
-        <h2>Mission Barisal &#x2014; Multi-Agent </h2>
-        <p>9 Zombiecoder agents working .</p>
-        <div class="suggestion-chips">
-          <div class="suggestion-chip" onclick="askAgent('Show me the current server status')">&#x1F4CA; Server status</div>
-          <div class="suggestion-chip" onclick="askAgent('List all available agents')">&#x1F916; List agents</div>
-          <div class="suggestion-chip" onclick="askAgent('What is Mission Barisal?')">&#x2753; What is this?</div>
-          <div class="suggestion-chip" onclick="askAgent('Help me debug a Node.js error')">&#x1F41B; Debug help</div>
+      <div class="hero-visual">
+        <div class="terminal" role="img" aria-label="ZombieCoder gateway routing example">
+          <div class="terminal-bar">
+            <span class="dot live"></span><span class="dot"></span><span class="dot"></span>
+            <span class="terminal-title">gateway / v1 / chat / completions</span>
+          </div>
+          <div class="terminal-body">
+            <div class="row"><span class="key">request</span><span>POST /v1/chat/completions</span></div>
+            <div class="row"><span class="key">agent</span><span>jarin · debug</span></div>
+            <div class="row"><span class="key">model</span><span>deepseek-v4.1-flash-free</span></div>
+            <div class="row"><span class="key">tools</span><span>filesystem · shell · mcp</span></div>
+            <div class="row"><span class="key">session</span><span>ses_••• · user scoped</span></div>
+            <div class="row"><span class="key">ledger</span><span class="ok">user, dir, transport, status saved</span></div>
+            <div class="row"><span class="key">approval</span><span class="warn">inactive until admin activates</span></div>
+          </div>
+          <div class="terminal-foot">HEALTH 200 · ONE ENDPOINT · MANY AGENTS</div>
         </div>
       </div>
     </div>
+  </section>
 
-    <!-- Input -->
-    <div class="chat-input-area">
-      <div class="file-preview hidden" id="filePreview" style="display:none;">
-        <span id="fileName"></span>
-        <span class="close" onclick="clearFile()">&times;</span>
+  <div class="ticker">
+    <div class="wrap ticker-inner">
+      <span>OpenAI compatible</span>
+      <span>MCP tools</span>
+      <span>Agent routing</span>
+      <span>Session ledger</span>
+      <span>Admin approval</span>
+      <span>SQLite WAL</span>
+    </div>
+  </div>
+
+  <section class="section wrap" id="platform">
+    <div class="section-head">
+      <span class="eyebrow"><span></span>Platform</span>
+      <h2>One endpoint. Every agent.</h2>
+      <p>The same gateway that serves the admin panel and the chat UI keeps routing, limits and history in one place. Point a client at the gateway and let it choose the agent and model.</p>
+    </div>
+    <div class="cards">
+      <article class="card">
+        <div class="card-mark">01</div>
+        <h3>Model routing</h3>
+        <p>An OpenAI-compatible surface that routes to the best available provider and reports the model that really served the request.</p>
+        <ul>
+          <li>Streaming and non-streaming calls</li>
+          <li>Per-user quota and expiry</li>
+          <li>Provider and fallback telemetry</li>
+        </ul>
+      </article>
+      <article class="card">
+        <div class="card-mark">02</div>
+        <h3>Agents and tools</h3>
+        <p>Coding agents such as Jarin, Nila, Brishti and Rashed run with the tools they need, including MCP servers and the local workspace.</p>
+        <ul>
+          <li>MCP device authorization</li>
+          <li>Working directory attribution</li>
+          <li>Project and chat routes</li>
+        </ul>
+      </article>
+      <article class="card">
+        <div class="card-mark">03</div>
+        <h3>Session ledger</h3>
+        <p>Every session, conversation and message turn is written to SQLite in WAL mode so the admin panel can audit what happened and when.</p>
+        <ul>
+          <li>User and transport recorded</li>
+          <li>Agent and model recorded</li>
+          <li>Message capture starts with this build</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section class="section access" id="access">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow"><span></span>Access</span>
+        <h2>Register once. Admin approves. Then chat.</h2>
+        <p>No dashboard and no self-service activation. The home page only takes a registration or a login, exactly like the admin form but for normal users.</p>
       </div>
-      <div class="input-container">
-        <textarea class="chat-input" id="chatInput" rows="1" placeholder="Ask the agents anything..." oninput="autoResize(this)"></textarea>
-        <div class="input-actions">
-          <button class="input-btn" onclick="document.getElementById('fileUpload').click()" title="Attach file">&#x1F4CE;</button>
-          <input type="file" id="fileUpload" style="display:none" onchange="handleFile(event)">
-          <button class="send-btn" id="sendBtn" onclick="sendMessage()" disabled>Send</button>
-        </div>
+      <div class="steps">
+        <article class="step">
+          <span class="step-num">STEP 01</span>
+          <h3>Create the account</h3>
+          <p>Submit your name, email, phone and password from this page. The account is stored immediately.</p>
+          <span class="pill wait">Status: inactive</span>
+        </article>
+        <article class="step">
+          <span class="step-num">STEP 02</span>
+          <h3>Admin activation</h3>
+          <p>An administrator reviews the request in the admin panel and activates the account, or creates it directly.</p>
+          <span class="pill go">Status: active</span>
+        </article>
+        <article class="step">
+          <span class="step-num">STEP 03</span>
+          <h3>Log in and build</h3>
+          <p>Log in with your user id or email and password. The same session unlocks the chat UI and project URLs.</p>
+          <span class="pill go">Chat unlocked</span>
+        </article>
       </div>
     </div>
+  </section>
+
+  <section class="section wrap" id="agents">
+    <div class="section-head">
+      <span class="eyebrow"><span></span>Agents</span>
+      <h2>Specialists, not a single black box.</h2>
+      <p>Each agent owns a slice of the work and reports under its own name. The chair aggregates the evidence, resolves conflicts and records the final decision.</p>
+    </div>
+    <div class="agents-grid">
+      <div class="agent"><span>Jarin</span><small>debug</small></div>
+      <div class="agent"><span>Nila</span><small>ui/ux</small></div>
+      <div class="agent"><span>Brishti</span><small>security</small></div>
+      <div class="agent"><span>Manu</span><small>architecture</small></div>
+      <div class="agent"><span>Rashed</span><small>performance</small></div>
+      <div class="agent"><span>Halim</span><small>docs</small></div>
+      <div class="agent"><span>Tuhin</span><small>models</small></div>
+      <div class="agent"><span>Majnu</span><small>qa</small></div>
+    </div>
+  </section>
+
+  <section class="cta">
+    <div>
+      <h2>Visible to everyone. Usable after approval.</h2>
+      <p>Open the chat to look around, or create an account now and wait for the admin activation. No dashboard, no extra steps.</p>
+    </div>
+    <div class="cta-actions">
+      <button class="btn primary" type="button" data-open="register">Create account</button>
+      <a class="btn ghost" href="/chat.html">Open chat</a>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-inner">
+    <div class="footer-brand">
+      <img src="/assets/zc/zombiecoder-logo.png" alt="ZombieCoder">
+    </div>
+    <p class="footer-note">ZombieCoder v3.2.1 · Mission Barisal agent gateway</p>
+    <div class="footer-links">
+      <a href="/chat.html">Chat</a>
+      <a href="/admin/zombie">Admin</a>
+      <a href="/health">Health</a>
+    </div>
+  </div>
+</footer>
+
+<div class="modal" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle" hidden>
+  <div class="modal-card">
+    <div class="modal-top">
+      <div>
+        <h2 id="loginTitle">Log in</h2>
+        <p class="sub">Use the email or user id and password approved by the admin.</p>
+      </div>
+      <button class="modal-close" type="button" data-close="loginModal">Close</button>
+    </div>
+    <form id="loginForm" novalidate>
+      <label class="field"><span>Email or user id</span>
+        <input name="email" type="text" autocomplete="username" required>
+      </label>
+      <label class="field"><span>Password</span>
+        <input name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button class="btn primary" type="submit">Log in</button>
+      <p class="form-msg" id="loginMsg" role="status"></p>
+    </form>
+    <p class="switch-line">New here?
+      <button class="link" type="button" data-open="register">Create an account</button>
+    </p>
   </div>
 </div>
 
-<!-- ═══ SETTINGS MODAL ═══ -->
-<div class="modal-overlay" id="settingsModal">
-  <div class="modal">
-    <div class="modal-header">
-      <h3>&#x2699;&#xFE0F; Settings &amp; Configuration</h3>
-      <button class="header-btn" onclick="toggleSettings()">&times;</button>
-    </div>
-    <div class="modal-body">
-      <div class="settings-section">
-        <div class="section-title">Server Connection</div>
-        <div class="settings-grid">
-          <div class="setting-item">
-            <label class="setting-label">Server URL</label>
-            <input type="text" class="setting-input" id="serverUrl" placeholder="https://zombiecoder.my.id">
-          </div>
-          <div class="setting-item">
-            <label class="setting-label">UDS Socket Path</label>
-            <input type="text" class="setting-input" id="udsPath" placeholder="/tmp/zombiecoder/mcp.sock">
-            <small style="color:var(--text-dim);font-size:11px;">Unix Domain Socket path (for local MCP connections)</small>
-          </div>
-          <div class="setting-item">
-            <label class="setting-label">API Key (optional)</label>
-            <input type="password" class="setting-input" id="apiKey" placeholder="Leave blank for local server">
-          </div>
-        </div>
+<div class="modal" id="registerModal" role="dialog" aria-modal="true" aria-labelledby="registerTitle" hidden>
+  <div class="modal-card">
+    <div class="modal-top">
+      <div>
+        <h2 id="registerTitle">Create account</h2>
+        <p class="sub">The account stays inactive until an admin activates it.</p>
       </div>
-      <div class="settings-section">
-        <div class="section-title">Appearance</div>
-        <div class="settings-grid">
-          <div class="setting-item">
-            <label class="setting-label">Theme</label>
-            <select class="setting-input" id="themeSelect">
-              <option value="dark">Dark</option>
-              <option value="light">Light</option>
-            </select>
-          </div>
-          <div class="setting-item">
-            <label class="setting-label">Language</label>
-            <select class="setting-input" id="langSelect">
-              <option value="bn">&#x1F1E7;&#x1F1E9; Bangla</option>
-              <option value="en">&#x1F1FA;&#x1F1F8; English</option>
-            </select>
-          </div>
-        </div>
-      </div>
-      <div class="settings-section">
-        <div class="section-title">Chat</div>
-        <div class="settings-grid">
-          <div class="setting-item">
-            <label class="setting-label">
-              <input type="checkbox" class="setting-input" id="streamToggle" checked style="width:auto"> Stream responses
-            </label>
-          </div>
-          <div class="setting-item">
-            <label class="setting-label">
-              <input type="checkbox" class="setting-input" id="autoSaveToggle" checked style="width:auto"> Auto-save chats
-            </label>
-          </div>
-          <div class="setting-item">
-            <label class="setting-label">Temperature: <span id="tempDisplay">0.7</span></label>
-            <input type="range" class="setting-input" id="temperature" min="0" max="2" step="0.1" value="0.7" oninput="document.getElementById('tempDisplay').textContent=this.value">
-          </div>
-          <div class="setting-item">
-            <label class="setting-label">Max Tokens</label>
-            <input type="number" class="setting-input" id="maxTokens" value="90096" min="64" max="32768">
-          </div>
-        </div>
-      </div>
+      <button class="modal-close" type="button" data-close="registerModal">Close</button>
     </div>
-    <div class="modal-footer">
-      <button class="modal-btn secondary" onclick="toggleSettings()">Cancel</button>
-      <button class="modal-btn primary" onclick="saveSettings()">Save &amp; Apply</button>
-    </div>
+    <form id="registerForm" novalidate>
+      <label class="field"><span>Name</span>
+        <input name="name" type="text" autocomplete="name" required>
+      </label>
+      <label class="field"><span>Email</span>
+        <input name="email" type="email" autocomplete="email" required>
+      </label>
+      <label class="field"><span>Phone</span>
+        <input name="phone" type="tel" autocomplete="tel" placeholder="Optional">
+      </label>
+      <label class="field"><span>Password</span>
+        <input name="password" type="password" autocomplete="new-password" minlength="8" required>
+      </label>
+      <button class="btn primary" type="submit">Submit registration</button>
+      <p class="form-msg" id="registerMsg" role="status"></p>
+    </form>
+    <p class="switch-line">Already approved?
+      <button class="link" type="button" data-open="login">Log in</button>
+    </p>
   </div>
 </div>
 
 <script>
-// ════════════════════════════════════════════════════════════
-// Mission Barisal — Copilot Interface
-// Connects to the Mission Barisal Engine Server (port 5050)
-// UDS, HTTP/HTTPS, WebSocket transport support
-// ═══════════════════════════════════════════════════════════════
+(function () {
+  var authPanel = document.getElementById('authActions');
+  var lastFocus = null;
 
-const SERVER_OS = navigator.platform; // 'Win32', 'Linux x86_64', etc.
-const defaults = {
-  serverUrl: 'http://localhost:5050',
-  udsPath: '/tmp/zombiecoder/mcp.sock',
-  theme: 'dark',
-  lang: 'bn',
-  temperature: 0.1,
-  maxTokens: 90096,
-  stream: true,
-  autoSave: true
-};
+  function byId(id) { return document.getElementById(id); }
 
-let config = { ...defaults };
-let chats = [];
-let currentChatId = null;
-let isStreaming = false;
-let abortController = null;
-let agents = [];
-let pendingAttachments = [];
-
-// ═══ INIT ═══
-document.addEventListener('DOMContentLoaded', init);
-
-function init() {
-  loadSettings();
-  loadChats();
-  applyTheme();
-  setupInput();
-  connectServer();
-}
-
-// ═══ SERVER CONNECTION ═══
-async function connectServer() {
-  try {
-    const res = await fetch(config.serverUrl + '/health');
-    const data = await res.json();
-    if (data.healthy) {
-      setStatus('online', data.serverType || 'connected');
-      updateInfo(data);
-      loadAgents();
-    } else {
-      setStatus('offline', 'Unhealthy');
-    }
-  } catch (e) {
-    setStatus('offline', 'Disconnected');
-    console.warn('[Mission Barisal] Server connection failed:', e.message);
-    // Retry after 5s
-    setTimeout(connectServer, 5050);
+  function openModal(name) {
+    var modal = byId(name + 'Modal');
+    if (!modal) return;
+    lastFocus = document.activeElement;
+    modal.hidden = false;
+    var first = modal.querySelector('input');
+    if (first) first.focus();
   }
-}
 
-function setStatus(state, text) {
-  const dot = document.getElementById('statusDot');
-  const txt = document.getElementById('statusText');
-  dot.className = 'status-dot ' + (state === 'online' ? '' : 'offline');
-  txt.textContent = text || state;
-}
-
-function updateInfo(data) {
-  setById('infoStatus', data.healthy ? 'Healthy' : 'Unhealthy');
-  setById('infoVersion', data.version || '-');
-  setById('infoDomain', data.domain || '-');
-  setById('infoAgents', data.agents + ' agents');
-  setById('infoModels', data.models + ' models');
-  setById('infoUds', config.udsPath);
-  setById('infoUptime', formatUptime(data.uptime));
-}
-
-function formatUptime(s) {
-  if (!s) return '-';
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  if (h > 0) return h + 'h ' + m + 'm';
-  if (m > 0) return m + 'm ' + sec + 's';
-  return sec + 's';
-}
-
-// ═══ AGENTS ═══
-async function loadAgents() {
-  try {
-    const res = await fetch(config.serverUrl + '/api/agents');
-    const data = await res.json();
-    agents = data.agents || [];
-    const sel = document.getElementById('agentSelect');
-    sel.innerHTML = '<option value="">&#x1F916; All Agents (Mission Mode)</option>';
-    agents.forEach(a => {
-      const opt = document.createElement('option');
-      opt.value = a.id;
-      opt.textContent = a.name + ' (' + a.role + ')';
-      sel.appendChild(opt);
-    });
-    sel.innerHTML += '<option value="__single__">-- Single Agent Mode --</option>';
-    agents.forEach(a => {
-      const opt = document.createElement('option');
-      opt.value = 'single:' + a.id;
-      opt.textContent = '  \u2192 ' + a.name;
-      opt.style.fontSize = '12px';
-      sel.appendChild(opt);
-    });
-  } catch (e) {
-    console.warn('[Mission Barisal] Failed to load agents:', e.message);
+  function closeModal(modal) {
+    if (!modal) return;
+    modal.hidden = true;
+    if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
   }
-}
 
-// ═══ SEND MESSAGE ═══
-function sendMessage() {
-  const input = document.getElementById('chatInput');
-  const msg = input.value.trim();
-  const attachments = pendingAttachments.map((item) => item.id);
-  if ((!msg && attachments.length === 0) || isStreaming) return;
-
-  const chat = getCurrentChat();
-  if (!chat) return;
-
-  const display = msg || 'See the attached file.';
-  const attachmentNote = pendingAttachments.length
-    ? '\n\n📎 ' + pendingAttachments.map((item) => item.name).join(', ')
-    : '';
-
-  // Add user message
-  addMessage(chat, { role: 'user', content: display + attachmentNote });
-  input.value = '';
-  document.getElementById('sendBtn').disabled = true;
-  input.style.height = 'auto';
-  updateChatTitle(chat, display);
-  saveChats();
-
-  // Show typing
-  showTyping();
-
-  // Call server
-  callAgent(chat, display, attachments);
-  clearFile();
-}
-
-async function callAgent(chat, msg, attachments) {
-  isStreaming = true;
-  abortController = new AbortController();
-
-  try {
-    const selected = document.getElementById('agentSelect').value;
-    const streamEnabled = config.stream;
-
-    // Determine if single agent or mission mode
-    let body;
-    if (selected && selected.startsWith('single:')) {
-      const agentId = selected.replace('single:', '');
-      // Single agent mode: POST /v1/chat/completions
-      body = createChatBody(msg, agentId, streamEnabled, attachments);
-    } else if (selected) {
-      // Specific agent in mission mode
-      body = createMissionBody(msg, [selected], streamEnabled, attachments);
-    } else {
-      // All agents (mission)
-      body = createMissionBody(msg, null, streamEnabled, attachments);
+  document.addEventListener('click', function (event) {
+    var opener = event.target.closest('[data-open]');
+    if (opener) {
+      event.preventDefault();
+      var name = opener.getAttribute('data-open');
+      var other = name === 'login' ? 'registerModal' : 'loginModal';
+      closeModal(byId(other));
+      openModal(name);
+      return;
     }
+    var closer = event.target.closest('[data-close]');
+    if (closer) {
+      closeModal(byId(closer.getAttribute('data-close')));
+      return;
+    }
+    if (event.target.classList && event.target.classList.contains('modal')) {
+      closeModal(event.target);
+    }
+  });
 
-    const url = selected && !selected.startsWith('single:') && selected !== ''
-      ? config.serverUrl + '/api/mission'
-      : config.serverUrl + '/v1/chat/completions';
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') {
+      closeModal(byId('loginModal'));
+      closeModal(byId('registerModal'));
+    }
+  });
 
-    const headers = { 'Content-Type': 'application/json' };
-    if (config.apiKey) headers['Authorization'] = 'Bearer ' + config.apiKey;
+  function message(el, text, kind) {
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'form-msg' + (kind ? ' ' + kind : '');
+  }
 
-    const res = await fetch(url, {
+  function postJson(url, payload) {
+    return fetch(url, {
       method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: abortController.signal
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { status: res.status, data: data };
+      });
     });
-
-    if (!res.ok) {
-      throw new Error('Server returned ' + res.status + ': ' + (await res.text()));
-    }
-
-    // Handle streaming vs non-streaming
-    if (streamEnabled && res.headers.get('content-type')?.includes('text/event-stream')) {
-      await handleStream(chat, res);
-    } else {
-      const data = await res.json();
-      await handleResponse(chat, data);
-    }
-
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      addMessage(chat, { role: 'assistant', content: '_[Cancelled]_' });
-    } else {
-      addMessage(chat, { role: 'assistant', content: '**Error:** ' + e.message });
-    }
-  } finally {
-    hideTyping();
-    isStreaming = false;
-    abortController = null;
-    document.getElementById('sendBtn').disabled = false;
-    saveChats();
   }
-}
 
-function createChatBody(msg, agentId, stream, attachments) {
-  return {
-    channel: 'web-chat',
-    model: agentId || 'code-guru',
-    messages: [{ role: 'user', content: msg }],
-    attachments: attachments || [],
-    temperature: parseFloat(config.temperature),
-    max_tokens: parseInt(config.maxTokens),
-    stream: stream
-  };
-}
+  function collectDeviceInfo() {
+    var nav = window.navigator || {};
+    var scr = window.screen || {};
+    var timezone = '';
+    try { timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (_) {}
+    var hints = nav.userAgentData || {};
+    return {
+      platform: hints.platform || nav.platform || '',
+      language: nav.language || '',
+      languages: Array.isArray(nav.languages) ? nav.languages.slice(0, 6) : [],
+      timezone: timezone,
+      screen: scr.width && scr.height ? (scr.width + 'x' + scr.height) : '',
+      viewport: (window.innerWidth + 'x' + window.innerHeight),
+      dpr: window.devicePixelRatio || 1,
+      touch: (('ontouchstart' in window) || Number(nav.maxTouchPoints || 0) > 0),
+      hardware_concurrency: nav.hardwareConcurrency || 0,
+      device_memory: nav.deviceMemory || 0,
+      referrer: document.referrer || ''
+    };
+  }
 
-function createMissionBody(msg, agents, stream, attachments) {
-  return {
-    channel: 'web-chat',
-    input: msg,
-    agents: agents || [],
-    attachments: attachments || [],
-    mode: agents && agents.length > 0 ? 'single' : 'mission',
-    session_id: currentChatId || ('chat_' + Date.now()),
-    stream: stream
-  };
-}
-
-async function handleStream(chat, res) {
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let aiContent = '';
-
-  // Create AI message placeholder
-  const msgId = 'msg_' + Date.now();
-  const msgEl = createAIMessage('', '');
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
-
-    for (const line of lines) {
-      if (line.startsWith('data: ')) {
-        const data = line.slice(6).trim();
-        if (data === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(data);
-          const delta = parsed.choices?.[0]?.delta?.content || '';
-          if (delta) {
-            aiContent += delta;
-            updateMessageContent(msgEl, aiContent);
-          }
-        } catch (e) {
-          // Try full content from mission mode
-          if (data) {
-            try {
-              const obj = JSON.parse(data);
-              if (obj.content) {
-                aiContent = obj.content;
-                updateMessageContent(msgEl, aiContent);
-              }
-            } catch(e2) {
-              // Raw text
-              aiContent += data;
-              updateMessageContent(msgEl, aiContent);
-            }
-          }
-        }
+  var registerForm = byId('registerForm');
+  if (registerForm) {
+    registerForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var msg = byId('registerMsg');
+      var form = new FormData(registerForm);
+      var name = String(form.get('name') || '').trim();
+      var email = String(form.get('email') || '').trim();
+      var phone = String(form.get('phone') || '').trim();
+      var password = String(form.get('password') || '');
+      if (!name || !email || password.length < 8) {
+        message(msg, 'Name, email and a password of at least 8 characters are required.', 'error');
+        return;
       }
-    }
-  }
-
-  // Save the message
-  addMessage(chat, { role: 'assistant', content: aiContent, agent: getSelectedAgentName() });
-}
-
-async function handleResponse(chat, data) {
-  let content = '';
-  if (data.choices?.[0]?.message?.content) {
-    content = data.choices[0].message.content;
-  } else if (data.content) {
-    content = data.content;
-  } else if (typeof data === 'string') {
-    content = data;
-  } else {
-    content = JSON.stringify(data, null, 2);
-  }
-  addMessage(chat, { role: 'assistant', content, agent: getSelectedAgentName() });
-}
-
-function getSelectedAgentName() {
-  const sel = document.getElementById('agentSelect');
-  return sel.options[sel.selectedIndex]?.text || 'AI';
-}
-
-// ═══ UI: MESSAGES ═══
-function addMessage(chat, msg) {
-  chat.messages.push({
-    id: 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2,6),
-    role: msg.role,
-    content: msg.content,
-    agent: msg.agent || '',
-    timestamp: new Date().toISOString()
-  });
-  renderMessages(chat.messages);
-  saveChats();
-}
-
-function renderMessages(messages) {
-  const container = document.getElementById('chatMessages');
-  container.innerHTML = '';
-
-  messages.forEach(msg => {
-    const isAI = msg.role === 'assistant';
-    const el = document.createElement('div');
-    el.className = 'message';
-    el.innerHTML = `
-      <div class="message-avatar ${isAI ? 'ai-avatar' : 'user-avatar'}">${isAI ? 'AI' : 'You'}</div>
-      <div class="message-content">
-        <div class="message-header">
-          <span class="sender-name">${isAI ? msg.agent || 'Mission Barisal' : 'You'}</span>
-          ${msg.agent ? '<span class="agent-badge">' + msg.agent.split('(')[0].trim() + '</span>' : ''}
-          <span class="message-time">${formatTime(msg.timestamp)}</span>
-        </div>
-        <div class="message-text">${formatContent(msg.content)}</div>
-      </div>`;
-    container.appendChild(el);
-  });
-
-  container.scrollTop = container.scrollHeight;
-}
-
-function formatContent(content) {
-  if (!content) return '';
-  // Escape HTML
-  let html = content.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  // Code blocks
-  html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    return '<pre><code>' + code.trim() + '</code></pre>';
-  });
-  // Inline code
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-  // Bold/italic
-  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-  // Newlines to paragraphs
-  const parts = html.split('\n\n');
-  html = parts.map(p => {
-    p = p.trim();
-    if (!p) return '';
-    if (p.startsWith('<pre>') || p.startsWith('<code>')) return p;
-    return '<p>' + p.replace(/\n/g, '<br>') + '</p>';
-  }).join('');
-  return html;
-}
-
-function createAIMessage(content, agent) {
-  const container = document.getElementById('chatMessages');
-  const el = document.createElement('div');
-  el.className = 'message';
-  el.innerHTML = `
-    <div class="message-avatar ai-avatar">AI</div>
-    <div class="message-content">
-      <div class="message-header">
-        <span class="sender-name">${agent || 'Mission Barisal'}</span>
-        <span class="message-time">Now</span>
-      </div>
-      <div class="message-text" id="streamingContent"></div>
-    </div>`;
-  container.appendChild(el);
-  container.scrollTop = container.scrollHeight;
-  return document.getElementById('streamingContent');
-}
-
-function updateMessageContent(el, content) {
-  el.innerHTML = formatContent(content);
-  el.closest('.chat-messages')?.scrollTo({ top: el.closest('.chat-messages')?.scrollHeight, behavior: 'smooth' });
-}
-
-function showTyping() {
-  const container = document.getElementById('chatMessages');
-  const el = document.createElement('div');
-  el.className = 'message';
-  el.id = 'typingIndicator';
-  el.innerHTML = `
-    <div class="message-avatar ai-avatar">AI</div>
-    <div class="message-content">
-      <div class="message-header"><span class="sender-name">Mission Barisal</span></div>
-      <div class="typing-indicator"><div class="typing-dot"></div><div class="typing-dot"></div><div class="typing-dot"></div></div>
-    </div>`;
-  container.appendChild(el);
-  container.scrollTop = container.scrollHeight;
-}
-
-function hideTyping() {
-  const el = document.getElementById('typingIndicator');
-  if (el) el.remove();
-}
-
-function formatTime(ts) {
-  if (!ts) return '';
-  const d = new Date(ts);
-  const now = new Date();
-  const diff = (now - d) / 1000;
-  if (diff < 60) return 'Just now';
-  if (diff < 3600) return Math.floor(diff/60) + 'm ago';
-  if (diff < 86400) return Math.floor(diff/3600) + 'h ago';
-  return d.toLocaleDateString();
-}
-
-// ═══ CHAT MANAGEMENT ═══
-function newChat() {
-  const chat = {
-    id: 'chat_' + Date.now(),
-    title: 'New conversation',
-    messages: [],
-    createdAt: new Date().toISOString()
-  };
-  chats.push(chat);
-  currentChatId = chat.id;
-  renderMessages([]);
-  renderHistory();
-  saveChats();
-  closeSidebar();
-  document.getElementById('chatInput').focus();
-}
-
-function getCurrentChat() {
-  if (!currentChatId || !chats.length) newChat();
-  return chats.find(c => c.id === currentChatId);
-}
-
-function switchChat(id) {
-  currentChatId = id;
-  const chat = chats.find(c => c.id === id);
-  if (chat) {
-    renderMessages(chat.messages);
-    renderHistory();
-  }
-  closeSidebar();
-}
-
-function deleteChat(id, e) {
-  if (e) e.stopPropagation();
-  chats = chats.filter(c => c.id !== id);
-  if (currentChatId === id) {
-    currentChatId = chats.length ? chats[chats.length - 1].id : null;
-    if (currentChatId) {
-      const chat = chats.find(c => c.id === currentChatId);
-      renderMessages(chat ? chat.messages : []);
-    } else {
-      renderMessages([]);
-    }
-  }
-  saveChats();
-  renderHistory();
-}
-
-function clearHistory() {
-  if (!chats.length || confirm('Clear all chat history?')) {
-    // Keep current chat or create new one
-    chats = [];
-    newChat();
-    saveChats();
-    renderHistory();
-  }
-}
-
-function updateChatTitle(chat, msg) {
-  if (chat.title === 'New conversation' && msg) {
-    chat.title = msg.length > 40 ? msg.slice(0, 40) + '...' : msg;
-  }
-}
-
-function renderHistory() {
-  const list = document.getElementById('historyList');
-  list.innerHTML = '';
-  const sorted = [...chats].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  sorted.forEach(chat => {
-    const el = document.createElement('div');
-    el.className = 'history-item' + (chat.id === currentChatId ? ' active' : '');
-    el.innerHTML = `
-      <span class="h-title">${chat.title}</span>
-      <button class="h-del" onclick="deleteChat('${chat.id}', event)" title="Delete">&times;</button>`;
-    el.onclick = () => switchChat(chat.id);
-    list.appendChild(el);
-  });
-}
-
-// ═══ SUGGESTION CLICKS ═══
-function askAgent(msg) {
-  document.getElementById('chatInput').value = msg;
-  document.getElementById('sendBtn').disabled = false;
-  sendMessage();
-}
-
-// ═══ SETTINGS ═══
-function loadSettings() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('mb_config') || '{}');
-    config = { ...defaults, ...saved };
-    document.getElementById('serverUrl').value = config.serverUrl;
-    document.getElementById('udsPath').value = config.udsPath;
-    document.getElementById('apiKey').value = config.apiKey || '';
-    document.getElementById('themeSelect').value = config.theme;
-    document.getElementById('langSelect').value = config.lang || 'bn';
-    document.getElementById('streamToggle').checked = config.stream !== false;
-    document.getElementById('autoSaveToggle').checked = config.autoSave !== false;
-    document.getElementById('temperature').value = config.temperature;
-    document.getElementById('tempDisplay').textContent = config.temperature;
-    document.getElementById('maxTokens').value = config.maxTokens || 4096;
-  } catch (e) { console.warn('Settings load error:', e); }
-}
-
-function saveSettings() {
-  config.serverUrl = document.getElementById('serverUrl').value.trim() || defaults.serverUrl;
-  config.udsPath = document.getElementById('udsPath').value.trim() || defaults.udsPath;
-  config.apiKey = document.getElementById('apiKey').value;
-  config.theme = document.getElementById('themeSelect').value;
-  config.lang = document.getElementById('langSelect').value;
-  config.stream = document.getElementById('streamToggle').checked;
-  config.autoSave = document.getElementById('autoSaveToggle').checked;
-  config.temperature = parseFloat(document.getElementById('temperature').value) || defaults.temperature;
-  config.maxTokens = parseInt(document.getElementById('maxTokens').value) || defaults.maxTokens;
-
-  localStorage.setItem('mb_config', JSON.stringify(config));
-  applyTheme();
-  toggleSettings();
-  // Reconnect with new settings
-  connectServer();
-  loadAgents();
-  showToast('Settings saved', 'success');
-}
-
-function toggleSettings() {
-  document.getElementById('settingsModal').classList.toggle('active');
-}
-
-function toggleTheme() {
-  config.theme = config.theme === 'dark' ? 'light' : 'dark';
-  localStorage.setItem('mb_config', JSON.stringify(config));
-  applyTheme();
-}
-
-function applyTheme() {
-  document.body.setAttribute('data-theme', config.theme || 'dark');
-  document.getElementById('themeBtn').textContent = config.theme === 'dark' ? '\u{1F319}' : '\u{2600}\u{FE0F}';
-}
-
-function toggleInfo() {
-  document.getElementById('infoPanel').classList.toggle('active');
-}
-
-// ═══ INPUT ═══
-function setupInput() {
-  const input = document.getElementById('chatInput');
-  const sendBtn = document.getElementById('sendBtn');
-  input.addEventListener('input', () => {
-    sendBtn.disabled = !input.value.trim() || isStreaming;
-  });
-  input.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      if (!sendBtn.disabled) sendMessage();
-    }
-  });
-}
-
-function autoResize(el) {
-  el.style.height = 'auto';
-  el.style.height = Math.min(el.scrollHeight, 200) + 'px';
-}
-
-async function handleFile(e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  const nameEl = document.getElementById('fileName');
-  document.getElementById('filePreview').style.display = 'flex';
-  nameEl.textContent = file.name + ' — uploading…';
-  try {
-    const res = await fetch(config.serverUrl + '/api/chat/upload', {
-      method: 'POST',
-      headers: {
-        'Content-Type': file.type || 'application/octet-stream',
-        'X-File-Name': encodeURIComponent(file.name)
-      },
-      body: file
+      message(msg, 'Submitting registration...');
+      postJson('/api/auth/register', { name: name, email: email, phone: phone, password: password, device_info: collectDeviceInfo() })
+        .then(function (out) {
+          if (out.status === 201) {
+            registerForm.reset();
+            message(msg, 'Registration received. The account is inactive until an admin activates it.', 'ok');
+          } else if (out.status === 409) {
+            message(msg, 'This email is already registered.', 'error');
+          } else {
+            message(msg, (out.data && out.data.error) || 'Registration failed. Try again.', 'error');
+          }
+        })
+        .catch(function () { message(msg, 'Network error. Try again.', 'error'); });
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.message || data.error || ('HTTP ' + res.status));
-    }
-    pendingAttachments = [data];
-    nameEl.textContent = data.name + ' (' + (data.bytes / 1024).toFixed(1) + ' KB)';
-  } catch (err) {
-    pendingAttachments = [];
-    nameEl.textContent = 'Upload failed: ' + err.message;
   }
-}
 
-function clearFile() {
-  pendingAttachments = [];
-  document.getElementById('fileUpload').value = '';
-  document.getElementById('filePreview').style.display = 'none';
-  document.getElementById('fileName').textContent = '';
-}
-
-// ═══ SIDEBAR ═══
-function toggleSidebar() {
-  document.getElementById('sidebar').classList.toggle('active');
-  document.getElementById('overlay').classList.toggle('active');
-}
-function closeSidebar() {
-  document.getElementById('sidebar').classList.remove('active');
-  document.getElementById('overlay').classList.remove('active');
-}
-
-// ═══ STORAGE ═══
-function loadChats() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('mb_chats') || '[]');
-    if (Array.isArray(saved) && saved.length > 0) {
-      chats = saved;
-      currentChatId = chats[chats.length - 1].id;
-      const chat = chats.find(c => c.id === currentChatId);
-      if (chat) renderMessages(chat.messages);
-    } else {
-      chats = [];
-      newChat();
-    }
-    renderHistory();
-  } catch (e) { console.warn('Chats load error:', e); newChat(); }
-}
-
-function saveChats() {
-  if (config.autoSave !== false) {
-    try { localStorage.setItem('mb_chats', JSON.stringify(chats)); }
-    catch (e) { console.warn('Chats save error:', e); }
+  var loginForm = byId('loginForm');
+  if (loginForm) {
+    loginForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var msg = byId('loginMsg');
+      var form = new FormData(loginForm);
+      var email = String(form.get('email') || '').trim();
+      var password = String(form.get('password') || '');
+      if (!email || !password) {
+        message(msg, 'Email or user id and password are required.', 'error');
+        return;
+      }
+      message(msg, 'Checking credentials...');
+      postJson('/api/auth/login', { email: email, password: password, device_info: collectDeviceInfo() })
+        .then(function (out) {
+          if (out.status === 200 && out.data && out.data.ok) {
+            message(msg, 'Login successful. Opening the chat...', 'ok');
+            window.location.href = '/chat.html';
+            return;
+          }
+          if (out.status === 403) {
+            message(msg, 'Account inactive. An admin must approve it before login.', 'error');
+            return;
+          }
+          if (out.status === 401) {
+            message(msg, 'Invalid email or password.', 'error');
+            return;
+          }
+          message(msg, (out.data && out.data.error) || 'Login failed. Try again.', 'error');
+        })
+        .catch(function () { message(msg, 'Network error. Try again.', 'error'); });
+    });
   }
-}
 
-// ═══ TOAST ═══
-function showToast(msg, type) {
-  const el = document.createElement('div');
-  el.style.cssText = 'position:fixed;bottom:20px;right:20px;padding:10px 18px;border-radius:8px;background:' +
-    (type === 'success' ? '#3fb950' : type === 'error' ? '#da3633' : '#58a6ff') +
-    ';color:#fff;z-index:5050;font-size:13px;box-shadow:0 4px 12px rgba(0,0,0,0.3);animation:fadeIn 0.3s ease;';
-  el.textContent = msg;
-  document.body.appendChild(el);
-  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.3s'; setTimeout(() => el.remove(), 300); }, 3000);
-}
+  function signedIn(user) {
+    if (!authPanel) return;
+    authPanel.textContent = '';
+    var who = document.createElement('span');
+    who.style.fontSize = '.86rem';
+    who.style.color = '#44506a';
+    who.textContent = 'Signed in as ' + (user.name || user.email || 'user');
+    var chat = document.createElement('a');
+    chat.className = 'btn primary';
+    chat.href = '/chat.html';
+    chat.textContent = 'Open chat';
+    var out = document.createElement('button');
+    out.className = 'btn ghost';
+    out.type = 'button';
+    out.textContent = 'Sign out';
+    out.addEventListener('click', function () {
+      fetch('/api/auth/logout', { method: 'POST', credentials: 'include' })
+        .then(function () { window.location.reload(); })
+        .catch(function () { window.location.reload(); });
+    });
+    authPanel.appendChild(who);
+    authPanel.appendChild(chat);
+    authPanel.appendChild(out);
+  }
 
-// ═══ HELPERS ═══
-function setById(id, val) {
-  const el = document.getElementById(id);
-  if (el) el.textContent = val;
-}
+  fetch('/api/auth/me', { credentials: 'include', headers: { 'Accept': 'application/json' } })
+    .then(function (res) { return res.ok ? res.json() : null; })
+    .then(function (data) { if (data && data.ok && data.user) signedIn(data.user); })
+    .catch(function () {});
 
-console.log('[Mission Barisal] Copilot interface loaded. Server:', config.serverUrl);
+  function openFromHash() {
+    if (window.location.hash === '#register') openModal('register');
+    else if (window.location.hash === '#login') openModal('login');
+  }
+  openFromHash();
+  window.addEventListener('hashchange', openFromHash);
+})();
 </script>
 </body>
 </html>

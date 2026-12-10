@@ -130,7 +130,6 @@ const COPY_FILES = [
   "mcp-client.js",
   "mcp-stdio-client.js",
   "note-store.js",
-  "local-llm-bridge.js",
   "identity.json",
   "PERSONAS.md",
   "README.md",

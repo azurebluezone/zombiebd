@@ -181,7 +181,7 @@ function startRemoteStub() {
         result = {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "remote-stub", version: "1.0.0" },
+          serverInfo: { name: "remote-stub", version: "3.2.1" },
         };
       } else if (msg.method === "tools/list") {
         result = {

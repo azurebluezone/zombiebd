@@ -16,6 +16,16 @@
     "rebuild-restart": "bash scripts/rebuild-restart.sh",
     "check:packaging": "node tests/package-install-check.js",
     "check:zero-width": "node scripts/zero-width-guard.js",
-    "check:hardening": "node tests/hardening-check.js"
+    "check:hardening": "node tests/hardening-check.js",
+    "css:build": "node scripts/build-tailwind.js",
+    "css:verify": "node tests/chat-production-errors-check.js"
+  },
+  "buildTooling": {
+    "note": "Tailwind is compiled by a CLI installed OUTSIDE this repository. node_modules must never exist inside the project.",
+    "tailwindcss": "3.4.17",
+    "plugins": [
+      "@tailwindcss/forms@0.5.10",
+      "@tailwindcss/container-queries@0.1.1"
+    ]
   }
 }

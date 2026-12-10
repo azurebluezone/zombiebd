@@ -59,24 +59,9 @@ wait_http() {
 }
 
 ensure_bridge() {
-  if http_ok "http://localhost:$BRIDGE_PORT/health"; then
-    ok "bridge :$BRIDGE_PORT"
-    return 0
-  fi
-  if ! "$NODE_BIN" --check local-llm-bridge.js >/dev/null 2>&1; then
-    fail "local-llm-bridge.js syntax"
-    return 1
-  fi
-  say "starting local-llm-bridge.js on :$BRIDGE_PORT ..."
-  nohup "$NODE_BIN" local-llm-bridge.js >> logs/bridge.log 2>&1 &
-  echo $! > logs/bridge.pid
-  if wait_http "http://localhost:$BRIDGE_PORT/health" 20; then
-    ok "bridge started"
-    return 0
-  fi
-  fail "bridge did not become ready — logs/bridge.log"
-  tail -n 20 logs/bridge.log 2>/dev/null
-  return 1
+  # Retired: the gateway talks to remote providers directly. No local
+  # middleman process is started by this launcher.
+  return 0
 }
 
 gateway_capabilities() {
@@ -181,6 +166,15 @@ fi
 say "=== zombiebd boot-all ==="
 say "root=$ROOT node=$("$NODE_BIN" -v 2>/dev/null || echo missing)"
 say "api=:$PORT bridge=:$BRIDGE_PORT"
+
+# Idempotent DB bootstrap: CREATE IF NOT EXISTS + ALTER only for a missing
+# column. An existing DB keeps its rows; a reset/restart never replaces them.
+if [ -f scripts/bootstrap-db.js ]; then
+  if ! "$NODE_BIN" scripts/bootstrap-db.js; then
+    fail "db bootstrap"
+    exit 1
+  fi
+fi
 
 ensure_bridge || exit 1
 ensure_gateway || exit 1

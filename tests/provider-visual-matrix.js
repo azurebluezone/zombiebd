@@ -303,7 +303,7 @@ async function takeScreenshot() {
       method: "initialize",
       params: {
         protocolVersion: "2025-06-18",
-        clientInfo: { name: "provider-visual-matrix", version: "1.0.0" },
+        clientInfo: { name: "provider-visual-matrix", version: "3.2.1" },
         capabilities: {},
       },
     },

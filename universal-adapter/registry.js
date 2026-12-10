@@ -483,7 +483,7 @@ function handleRpc(msg, ctx) {
       return reply({
         protocolVersion: p.protocolVersion || "2025-06-18",
         capabilities: { tools: { listChanged: true }, logging: {} },
-        serverInfo: { name: "zombie-universal-adapter", version: "1.0.0" },
+        serverInfo: { name: "zombie-universal-adapter", version: "3.2.1" },
         instructions:
           "Universal MCP adapter — HTTP, HTTPS and stdio from one process. " +
           `Allowed filesystem roots: ${ROOTS.join(", ")}`,

@@ -43,6 +43,9 @@ const MATRIX_PROMPT = "Reply with exactly: OK";
 const GAP_MS = Number(process.env.E2E_GAP_MS || 4500);
 const MAX_ATTEMPTS = 5;
 const NO_RESET = process.argv.includes("--no-reset");
+// A workdir switch is session-bound; the same id must accompany every task
+// request so the gateway both logs CHAT_WORKDIR and routes tool calls there.
+const WORK_SESSION_ID = "e2e-workspace-" + crypto.randomUUID();
 
 const state = {
   startedAt: new Date().toISOString(),
@@ -80,12 +83,19 @@ function envFile() {
 }
 
 const ENV = Object.assign({}, envFile(), process.env);
+// Admin routes require the admin token (not the general API key) plus the
+// panel session cookie minted by GET /admin/zombie.
 const ADMIN_KEY =
-  ENV.ADMIN_API_KEY || ENV.MCP_ADMIN_TOKEN || ENV.ADMIN_TOKEN || "";
+  ENV.ADMIN_TOKEN || ENV.MCP_ADMIN_TOKEN || ENV.ADMIN_API_KEY || "";
 const PORT = Number(ENV.PORT || 5050);
-const UDS = String(ENV.UDS || "/tmp/zombiecoder/mcp.sock")
-  .split(",")[0]
-  .trim();
+// The gateway owns data/run/mcp.sock (lib/env.js DEFAULTS.UDS) and publishes
+// the same path in UDS_1; /tmp/zombiecoder was the retired bridge socket.
+const UDS = path.resolve(
+  ROOT,
+  String(ENV.UDS || ENV.UDS_1 || "data/run/mcp.sock")
+    .split(",")[0]
+    .trim(),
+);
 const HTTPS_PORT = Number(ENV.CADDY_HTTPS_PORT || 443);
 const GRPC_PORT = Number(ENV.GRPC_PORT || 5052);
 
@@ -138,7 +148,9 @@ function findServerPid() {
   }
   let raw = "";
   try {
-    raw = execFileSync("pgrep", ["-f", "node start.js --start-all -s"], {
+    // argv[0] may be an absolute node path (systemd/rebuild launcher), so
+    // match the script and mode instead of the literal "node start.js" text.
+    raw = execFileSync("pgrep", ["-f", "start.js --start-all -s"], {
       encoding: "utf8",
     });
   } catch (_) {
@@ -194,38 +206,65 @@ function httpJson(opts) {
     req.end();
   });
 }
-function admin(method, urlPath, body) {
-  const payload = body ? JSON.stringify(body) : "";
-  return httpJson({
+let PANEL_COOKIE = "";
+async function ensureAdminSession() {
+  if (PANEL_COOKIE) return;
+  const r = await httpJson({
     host: "localhost",
     port: PORT,
-    path: urlPath,
-    method,
-    headers: Object.assign(
-      { "x-api-key": ADMIN_KEY },
-      payload
-        ? {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(payload),
-          }
-        : {},
-    ),
-    body: payload,
-  }).then((r) => {
-    let parsed = null;
-    try {
-      parsed = JSON.parse(r.raw);
-    } catch (_) {
-      parsed = { raw: r.raw.slice(0, 400) };
-    }
-    if (r.status < 200 || r.status >= 300) {
-      throw new Error(
-        "admin " + method + " " + urlPath + " -> " + r.status + " " +
-          JSON.stringify(parsed).slice(0, 300),
-      );
-    }
-    return parsed;
+    path: "/admin/zombie",
+    method: "GET",
+    headers: { "x-admin-token": ADMIN_KEY },
   });
+  if (r.status !== 200) {
+    throw new Error("admin panel login -> " + r.status);
+  }
+  const raw = r.headers && r.headers["set-cookie"];
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  if (!first || !String(first).startsWith("zc_panel=")) {
+    throw new Error("admin panel login did not mint a zc_panel cookie");
+  }
+  PANEL_COOKIE = String(first).split(";")[0];
+}
+async function admin(method, urlPath, body) {
+  const payload = body ? JSON.stringify(body) : "";
+  const call = async () => {
+    await ensureAdminSession();
+    return httpJson({
+      host: "localhost",
+      port: PORT,
+      path: urlPath,
+      method,
+      headers: Object.assign(
+        { "x-admin-token": ADMIN_KEY, cookie: PANEL_COOKIE },
+        payload
+          ? {
+              "content-type": "application/json",
+              "content-length": Buffer.byteLength(payload),
+            }
+          : {},
+      ),
+      body: payload,
+    });
+  };
+  let r = await call();
+  if (r.status === 401) {
+    PANEL_COOKIE = "";
+    r = await call();
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(r.raw);
+  } catch (_) {
+    parsed = { raw: r.raw.slice(0, 400) };
+  }
+  if (r.status < 200 || r.status >= 300) {
+    throw new Error(
+      "admin " + method + " " + urlPath + " -> " + r.status + " " +
+        JSON.stringify(parsed).slice(0, 300),
+    );
+  }
+  return parsed;
 }
 function parseOpenAI(raw) {
   let d;
@@ -357,7 +396,10 @@ function headersFor(body, opts) {
     "content-type": "application/json",
     "content-length": Buffer.byteLength(body),
   };
-  if (opts && opts.workDir) h["x-working-dir"] = opts.workDir;
+  if (opts && opts.workDir) {
+    h["x-working-dir"] = opts.workDir;
+    h["x-session-id"] = WORK_SESSION_ID;
+  }
   return h;
 }
 
@@ -746,24 +788,28 @@ const TASK_TOOLS = {
   },
 };
 
+// The HTTP chat tool layer resolves relative paths against the gateway's
+// project directory, not the client workspace, so the task addresses the file
+// by absolute path. The harness still owns and inspects WORK_DIR.
+const TASK_FILE = path.join(WORK_DIR, "workspace", "calculator.py");
 const CREATOR_PROMPT = [
   "You are working inside " + WORK_DIR + ".",
-  "Use write_file to create workspace/calculator.py.",
+  "Use write_file to create " + TASK_FILE + ".",
   "The file must contain an intentional bug: add(a, b) returns a - b instead of a + b.",
   "Include exactly this self-test at the bottom:",
   'if __name__ == "__main__":',
   "    result = add(2, 3)",
   "    print(result)",
   '    assert result == 5, "expected 5"',
-  "Then use exec to run: python3 workspace/calculator.py",
+  "Then use exec to run: python3 " + TASK_FILE,
   "Report the command output and exit code. Do NOT fix the bug; the next agent will.",
 ].join("\n");
 
 const SOLVER_PROMPT = [
   "You are working inside " + WORK_DIR + ".",
-  "workspace/calculator.py is broken: python3 workspace/calculator.py exits non-zero.",
+  TASK_FILE + " is broken: python3 " + TASK_FILE + " exits non-zero.",
   "Use read_file to read it, fix the defect with write_file, then use exec to run:",
-  "python3 workspace/calculator.py",
+  "python3 " + TASK_FILE,
   "The program must print exactly 5 and exit 0. Report the final command output.",
 ].join("\n");
 

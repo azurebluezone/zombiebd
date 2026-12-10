@@ -58,7 +58,7 @@ function postJson(url, body) {
           "content-length": payload.length,
           accept: "application/json",
           "x-mcp-client-name": "live-server-independence-check",
-          "x-mcp-client-version": "1.0.0",
+          "x-mcp-client-version": "3.2.1",
         },
       },
       (res) => {
@@ -109,7 +109,7 @@ function initializeBody(roots, id) {
     method: "initialize",
     params: {
       protocolVersion: "2025-06-18",
-      clientInfo: { name: "live-server-independence-check", version: "1.0.0" },
+      clientInfo: { name: "live-server-independence-check", version: "3.2.1" },
       roots: roots,
     },
   };

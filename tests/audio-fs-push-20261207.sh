@@ -34,7 +34,7 @@ CHILD=workspaces/child-move-20261207/child.json
 [ -f "$CHILD" ] || note "child.json missing"
 if [ -f "$CHILD" ]; then
   grep -q '"marker": "CHILD_MOVE_OK"' "$CHILD" || note "CHILD_MOVE_OK missing"
-  grep -q '"pwd": "/home/sahon/zombiebd/workspaces/child-move-20261207"' "$CHILD" || note "child pwd mismatch"
+  grep -q '"pwd": "'"$(pwd)"'/workspaces/child-move-20261207"' "$CHILD" || note "child pwd mismatch"
   grep -q 'TARGET_DIR_OK' "$CHILD" || note "child read output missing"
 fi
 

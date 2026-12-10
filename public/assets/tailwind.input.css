@@ -1,0 +1,9 @@
+/*
+ * public/assets/tailwind.input.css — Tailwind CLI entry point.
+ *
+ * The CLI emits public/assets/tailwind.chat.css and tailwind.home.css from
+ * this file. Production pages link the compiled output; no CDN is involved.
+ */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;

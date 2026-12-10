@@ -84,7 +84,7 @@ function initBody(name, id) {
     method: "initialize",
     params: {
       protocolVersion: "2025-11-25",
-      clientInfo: { name, version: "1.0.0" },
+      clientInfo: { name, version: "3.2.1" },
     },
   };
 }

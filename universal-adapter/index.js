@@ -43,7 +43,7 @@ const bar = () => console.log("─".repeat(68));
 
 function banner(modes) {
   bar();
-  log("ZombieCoder Universal Transport Adapter v1.0.0");
+  log("ZombieCoder Universal Transport Adapter v3.2.1");
   bar();
   log("root allowed :", registry.ROOTS.join(", "));
   log("tools (local):", registry.listTools().length, "→", registry.listTools().join(", "));

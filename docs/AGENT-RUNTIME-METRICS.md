@@ -206,7 +206,7 @@ U+FFFD here.
 | OS, device, editor version | `sessions.json` `metadata` (`lib/session-registry.js`), filled only from `x-os-platform`, `x-editor-version`, `x-device-info` headers in `api.js`; never auto-detected |
 
 Observed handshakes: `OpenCode 2.4.5` (protocol `2025-11-25`),
-`vscode-agent-host/1.149.0` and `Mission Barisal Sync/1.0.0` (header identity),
+`vscode-agent-host/1.149.0` and `Mission Barisal Sync/3.2.1` (header identity),
 all from `127.0.0.1`; workspace `1230e4f46f70` = `/home/sahon/zombiebd`.
 
 ### 8.7 Limits

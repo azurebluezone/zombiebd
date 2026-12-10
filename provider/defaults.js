@@ -22,11 +22,6 @@
 const { DEFAULTS } = require("../lib/env");
 
 const BUILTINS = Object.freeze({
-  opencode: {
-    name: "OpenCode",
-    type: "openai",
-    baseUrl: "https://opencode.ai/zen/v1",
-  },
   groq: {
     name: "Groq",
     type: "openai",
@@ -37,34 +32,10 @@ const BUILTINS = Object.freeze({
     type: "gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
   },
-  ollama: {
-    name: "Ollama",
-    type: "openai",
-    // The OpenAI-compatible surface is /v1. The native adapter strips it
-    // again for /api/chat, so one default works for both dialects.
-    baseUrl: "http://localhost:11434/v1",
-  },
-  ollama_cloud: {
-    name: "Ollama Cloud",
-    type: "openai",
-    baseUrl: "https://ollama.com",
-  },
-  bridge: {
-    name: "Local LLM Bridge",
-    type: "openai",
-    baseUrl: "",
-  },
 });
 
 function envOf(options) {
   return (options && options.env) || process.env;
-}
-
-function bridgeBase(env) {
-  return (
-    env.BRIDGE_BASE ||
-    "http://localhost:" + (env.BRIDGE_PORT || DEFAULTS.BRIDGE_PORT) + "/v1"
-  );
 }
 
 /**
@@ -82,7 +53,6 @@ function resolveBaseUrl(id, raw, options) {
   const configured = String(raw == null ? "" : raw).trim();
 
   if (!configured) {
-    if (key === "bridge") return bridgeBase(env);
     return BUILTINS[key] ? BUILTINS[key].baseUrl : "";
   }
 
@@ -101,8 +71,6 @@ function resolveBaseUrl(id, raw, options) {
         (key === "ollama" || key === "ollama_cloud") &&
         opts.dialect === "openai"
       ) {
-        url.pathname = "/v1";
-      } else if (key === "bridge") {
         url.pathname = "/v1";
       }
     }
