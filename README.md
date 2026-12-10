@@ -195,10 +195,12 @@ or more returned `PONG` in the verified run.
 
 ---
 
-## MCP Tools (101)
+## MCP Tools (109)
 
-The live registry is the only list that matters: 101 tools on 2026-11-22, all
-carrying an `inputSchema`. `tests/docs-claims-check.js` audits this heading on
+The live registry is the only list that matters: 109 tools on 2026-12-10, all
+carrying an `inputSchema`. Eight of them are aliases for the names editor
+agents already use (`run_in_terminal`, `grep_search`, `memory`, ...); the
+canonical tool is unchanged. `tests/docs-claims-check.js` audits this heading on
 demand; documentation is advisory and never gates the runtime or the installer.
 
 ```bash

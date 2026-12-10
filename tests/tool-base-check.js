@@ -193,6 +193,19 @@ const text = (r) => (r && r.result && r.result.content && r.result.content[0] &&
     });
     check("grep speaks the adapter vocabulary too", text(grepped).includes("note.md"), text(grepped).slice(0, 50).replace(/\n/g, " "));
 
+    // The three names a Copilot-style agent reaches for first.
+    const aliasCalls = [
+      ["run_in_terminal", { command: "pwd" }, "terminal"],
+      ["grep_search", { query: "TOOL_ALIASES", include: "api.js", maxResults: 1 }, "grep"],
+      ["memory", { query: "anything" }, "memory_search"],
+    ];
+    for (const [alias, args, target] of aliasCalls) {
+      const out = await rpc({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: alias, arguments: args } });
+      const body = text(out);
+      check("alias " + alias + " runs " + target, !!(out && out.result) && !/Tool not found/i.test(body), body.slice(0, 50).replace(/\n/g, " "));
+    }
+    check("alias names are published", names.includes("run_in_terminal") && names.includes("grep_search") && names.includes("memory"), "8 aliases");
+
     const info = await rpc({
       jsonrpc: "2.0",
       id: 5,

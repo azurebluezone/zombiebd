@@ -10677,6 +10677,76 @@ function isPathSafe(targetPath, workingDir) {
   return fsScope.within(targetPath, roots);
 }
 
+// ── Tool aliases: the names an editor's built-in agent already uses ─────────
+// A model that grew up on VS Code/Copilot calls run_in_terminal, grep_search
+// and memory. Those names were never in this registry, so the call died as
+// "Tool not found" even though terminal, grep and memory_search were right
+// there. Publishing the aliases (and dispatching them to the real tool) makes
+// the habitual name work without renaming anything that already exists.
+const TOOL_ALIASES = {
+  run_in_terminal: { target: "terminal", origin: "VS Code / Copilot" },
+  run_command: { target: "terminal", origin: "generic agent" },
+  grep_search: { target: "grep", origin: "VS Code / Copilot" },
+  file_search: { target: "glob", origin: "VS Code / Copilot" },
+  search_files: { target: "glob", origin: "generic agent" },
+  list_dir: { target: "list_directory", origin: "generic agent" },
+  create_file: { target: "write_file", origin: "generic agent" },
+  memory: { target: "memory_search", origin: "VS Code / Copilot" },
+};
+
+(function registerToolAliases() {
+  // MCP_TOOL_ALIASES=0 keeps the catalogue strictly canonical.
+  if (String(process.env.MCP_TOOL_ALIASES || "1").trim() === "0") return;
+  for (const [alias, spec] of Object.entries(TOOL_ALIASES)) {
+    const base = MCP_TOOLS[spec.target];
+    if (!base || MCP_TOOLS[alias]) continue;
+    MCP_TOOLS[alias] = {
+      description:
+        "[alias of " + spec.target + "] " + base.description,
+      params: base.params,
+      required: base.required,
+    };
+  }
+})();
+
+// Editors disagree about argument names too: filePath/file_path/filename vs
+// path, cmd/commandLine vs command. Normalise them once, here, instead of
+// teaching every handler a second vocabulary.
+function normalizeToolArgs(args) {
+  if (!args || typeof args !== "object") return {};
+  const out = { ...args };
+  const pick = (...names) => {
+    for (const name of names) {
+      if (out[name] !== undefined && out[name] !== null && out[name] !== "") {
+        return out[name];
+      }
+    }
+    return undefined;
+  };
+  if (out.path === undefined) {
+    const p = pick("filePath", "file_path", "filename", "file", "target_file");
+    if (p !== undefined) out.path = p;
+  }
+  if (out.command === undefined) {
+    const c = pick("cmd", "commandLine", "shell_command");
+    if (c !== undefined) out.command = c;
+  }
+  if (out.content === undefined) {
+    const t = pick("file_text", "text", "newContent");
+    if (t !== undefined) out.content = t;
+  }
+  if (out.query === undefined) {
+    const q = pick("searchQuery", "search_query", "pattern");
+    if (q !== undefined) out.query = q;
+  }
+  // file_search/file_search's "query" is a glob; glob's "pattern" is the same
+  // idea under the other name.
+  if (out.pattern === undefined && out.query !== undefined) {
+    out.pattern = out.query;
+  }
+  return out;
+}
+
 // ONE TOOL BASE — name resolution.
 // A client that cached "<server>__<tool>" (or the bare name) must never get
 // "Tool not found" just because the catalogue spells it the other way. Resolve
@@ -10718,6 +10788,11 @@ function resolveToolAlias(tool) {
 
 async function executeMcpTool(tool, args, ctx) {
   tool = resolveToolAlias(tool);
+  args = normalizeToolArgs(args);
+  // A published alias runs the real implementation; the catalogue keeps both
+  // names so a client sees what it expects.
+  const alias = TOOL_ALIASES[tool];
+  if (alias && MCP_TOOLS[alias.target]) tool = alias.target;
   const id = nextMcpId++;
   // Per-session workspace: the agent tool loop passes the session's dir. A
   // direct MCP/UDS/WS tool call can pass `session_id` in its args instead, so
@@ -21246,6 +21321,10 @@ async function init() {
     const externalTools = externalMcp.getAllTools();
     const knownServers = new Set(externalTools.map((t) => t.serverName));
     for (const t of externalTools) {
+      // The adapter mirrors this registry, aliases included. Registering
+      // "universal-adapter__run_in_terminal" would publish the same tool twice
+      // under a second name, so the alias stays the only copy.
+      if (TOOL_ALIASES[t.name]) continue;
       const head = String(t.name || "").split("__")[0];
       if (String(t.name || "").includes("__") && knownServers.has(head)) {
         continue; // re-exported nested tool, not a native one

@@ -5,7 +5,7 @@ operator's side of that contract: how a client connects, how the working
 directory is chosen, and how an agent calls a tool when the file it wants is
 not under the server's cwd.
 
-Live state at the time of writing: **101 tools**, `healthy=true`, version
+Live state at the time of writing: **109 tools** (101 canonical + 8 aliases), `healthy=true`, version
 3.2.1. The only authoritative list is the live one — never a snapshot in a
 file.
 
@@ -32,6 +32,28 @@ ADAPTER_TOOL_SOURCE=local      # adapter sandbox only (old behaviour)
 
 ---
 
+### Editor tool names (aliases)
+
+An agent that grew up on VS Code/Copilot asks for `run_in_terminal`,
+`grep_search` and `memory`. Those names are published as aliases of the real
+tools, so the habitual call works instead of dying as `Tool not found`:
+
+| Alias | Runs |
+|---|---|
+| `run_in_terminal`, `run_command` | `terminal` |
+| `grep_search` | `grep` |
+| `file_search`, `search_files` | `glob` |
+| `list_dir` | `list_directory` |
+| `create_file` | `write_file` |
+| `memory` | `memory_search` |
+
+Argument names are normalised too: `filePath`/`file_path`/`filename` → `path`,
+`cmd`/`commandLine` → `command`, `file_text`/`text` → `content`, and
+`query` → `pattern` where a glob is expected. `MCP_TOOL_ALIASES=0` removes the
+aliases and leaves the catalogue strictly canonical.
+
+---
+
 ## 2. Connect
 
 | Transport | Endpoint | Notes |
@@ -55,7 +77,7 @@ curl -s -X POST http://127.0.0.1:5050/mcp \
 The response carries the catalogue in headers too:
 
 ```
-X-MCP-Tools-Count: 101
+X-MCP-Tools-Count: 109
 X-MCP-Tools: read_file,write_file,list_directory,...
 X-MCP-Tools-Truncated: 0
 X-MCP-Tools-Ready: 1
