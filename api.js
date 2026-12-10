@@ -88,7 +88,7 @@
 //   11770  | handleMessage() — 8-step processing pipeline
 //   11987  | shutdown() — Graceful shutdown + cleanup
 // ---------+--------------------------------------------------------------------------
-// Total: ~19100 lines · Zero external dependencies · 36 MCP tools (26 gateway + 10 external) · 4 transports
+// Total: ~22958 lines · Zero external dependencies · 109 MCP tools (37 core + 72 external) · 6 transports
 // Section: OS-Aware Auto-Setup (line 153) creates .missionbarisal/ at runtime
 //          with version.json, mcp-config.json, vscode.json, jetbrains.json, editor-config.json
 // =============================================================================
