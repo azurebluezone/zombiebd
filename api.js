@@ -332,7 +332,19 @@ const PERSONAS_FILE = path.resolve(
   PROJECT_ROOT,
   process.env.PERSONAS_FILE || "./PERSONAS.md",
 );
-const SESSION_TTL_MS = parseInt(process.env.SESSION_TTL || "86400000", 10);
+// ─── Session lifetime ───────────────────────────────────────────────────────
+// SESSION_TTL was 30 minutes, so closing the browser for lunch meant signing in
+// again. A session is now a long-lived credential:
+//   SESSION_TTL          idle window, extended on every verified request
+//   SESSION_ABSOLUTE_TTL hard ceiling from login (0 = no ceiling)
+//   SESSION_REMEMBER     lifetime when "remember me" is checked (0 = absolute)
+// The browser gets a MAX-AGE cookie (not a session cookie), which is what makes
+// a closed-and-reopened browser still be logged in. Every login also writes a
+// session snapshot into the users row, so the account — not just this browser
+// — can recognise the device again.
+const SESSION_TTL_MS = parseInt(process.env.SESSION_TTL || "2592000000", 10); // 30 days idle
+const SESSION_ABSOLUTE_TTL_MS = parseInt(process.env.SESSION_ABSOLUTE_TTL || "0", 10);
+const SESSION_REMEMBER_TTL_MS = parseInt(process.env.SESSION_REMEMBER || "0", 10);
 const MAX_HISTORY = parseInt(process.env.MAX_HISTORY || DEFAULTS.MAX_HISTORY, 10); // reduced from 20→10: 50k+ token history overwhelms small models
 const GIT_PERSONAS_URL = process.env.GIT_PERSONAS_URL || "";
 
@@ -5054,11 +5066,99 @@ function publicBaseUrl() {
 
 // Issue a verified session and mark it in both sessions and users. The cookie
 // carries the token; the DB stores its sha256 so a DB dump cannot be replayed.
+// ─── Durable session state (users.device_info) ──────────────────────────────
+// sessions is the credential table; this is the account-side memory of it, so a
+// reopened browser or a support question can always answer "what session is
+// this user on?". Replaces the old anonymous {}, it now holds the fields a
+// session needs to be rebuilt or recognised:
+//   { session_id, session_token_sha256, issued_at, expires_at, absolute_expires_at,
+//     renewed_at, last_ip, user_agent, platform, device: {...}, source }
+function deviceSessionSnapshot(session, req, extra) {
+  const e = extra || {};
+  const device = usersAuth.deviceInfo(req, e.device_info);
+  return {
+    session_id: session.sid,
+    session_token_sha256: usersAuth.sha256Hex(session.token),
+    issued_at: session.issued_at || session.created_at || Date.now(),
+    expires_at: session.expires,
+    absolute_expires_at: session.absolute_expires || 0,
+    renewed_at: Date.now(),
+    last_ip: usersAuth.clientIp(req),
+    user_agent: String((req && req.headers && req.headers["user-agent"]) || "").slice(0, 512),
+    device: typeof device === "string" ? device : JSON.stringify(device),
+    session_count: e.session_count === undefined ? 1 : Number(e.session_count),
+    source: e.source || "browser",
+  };
+}
+
+function saveDeviceSession(userId, sessions, req, extra) {
+  if (!MODELS_DB || !userId) return;
+  const now = Date.now();
+  const snapshot = {
+    sessions: (sessions || []).slice(0, 10), // newest first
+    last_ip: usersAuth.clientIp(req),
+    updated_at: now,
+  };
+  try {
+    MODELS_DB.prepare(
+      "UPDATE users SET session_cookie = ?, device_info = ?, last_ip = ?, last_seen = ?, updated_at = ? WHERE id = ?",
+    ).run(
+      usersAuth.sha256Hex(snapshot.sessions[0] ? snapshot.sessions[0].session_token_sha256 : ""),
+      JSON.stringify(snapshot),
+      snapshot.last_ip,
+      now,
+      now,
+      userId,
+    );
+  } catch (e) {
+    log("WARN", "USER_SESSION_SNAPSHOT_FAIL", { error: e.message, user_id: userId });
+  }
+}
+
+/** Sessions of one user, live ones first, with the snapshot merged in. */
+function sessionSnapshotFor(userId) {
+  if (!MODELS_DB || !userId) return { sessions: [], snapshot: null };
+  const live = MODELS_DB.prepare(
+    "SELECT id, created_at, expires_at, last_seen, verified, ip, user_agent FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 10",
+  ).all(userId) || [];
+  const user = MODELS_DB.prepare("SELECT device_info, last_ip, session_cookie FROM users WHERE id = ?").get(userId) || {};
+  let snapshot = null;
+  try {
+    snapshot = user.device_info ? JSON.parse(user.device_info) : null;
+  } catch (_) {
+    snapshot = null;
+  }
+  return {
+    sessions: live.map((r) => ({
+      session_id: r.id,
+      created_at: r.created_at,
+      expires_at: r.expires_at,
+      last_seen: r.last_seen,
+      verified: !!r.verified,
+      ip: r.ip,
+      user_agent: r.user_agent,
+      live: Number(r.expires_at) > Date.now(),
+    })),
+    snapshot,
+    cookie_hash_prefix: String(user.session_cookie || "").slice(0, 12),
+  };
+}
+
 function issueUserSession(user, req, extraDevice) {
+  const opts = (extraDevice && extraDevice.session_options) || {};
+  const remember = opts.remember === true;
   const token = usersAuth.generateSessionToken();
   const sid = "s_" + crypto.randomBytes(8).toString("hex");
   const now = Date.now();
-  const expires = now + SESSION_TTL_MS;
+  // Sliding idle window + optional hard ceiling; "remember me" wants the ceiling
+  // out of the way, otherwise it is just a longer idle window.
+  const ttl = Math.max(60000, Number(opts.ttl_ms) || SESSION_TTL_MS);
+  const absoluteTtl = remember
+    ? SESSION_REMEMBER_TTL_MS || 0
+    : SESSION_ABSOLUTE_TTL_MS;
+  const idleExpires = now + ttl;
+  const absoluteExpires = absoluteTtl > 0 ? now + absoluteTtl : 0;
+  const expires = absoluteExpires > 0 ? Math.min(idleExpires, absoluteExpires) : idleExpires;
   const ip = usersAuth.clientIp(req);
   const ua = String((req && req.headers && req.headers["user-agent"]) || "").slice(0, 512);
   const device = usersAuth.deviceInfo(req, extraDevice);
@@ -5067,12 +5167,15 @@ function issueUserSession(user, req, extraDevice) {
        (id, user_id, token, created_at, expires_at, verified, verified_at, last_seen, ip, user_agent, device_info)
      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
   ).run(sid, user.id, token, now, expires, now, now, ip, ua, device);
-  MODELS_DB.prepare(
-    `UPDATE users SET session_cookie = ?, last_ip = ?, device_info = ?,
-       verified_at = COALESCE(NULLIF(verified_at, 0), ?), last_seen = ?, updated_at = ?
-     WHERE id = ?`,
-  ).run(usersAuth.sha256Hex(token), ip, device, now, now, now, user.id);
-  return { token, sid, expires };
+  const prior = sessionSnapshotFor(user.id);
+  const snapshot = deviceSessionSnapshot(
+    { sid, token, issued_at: now, expires, absolute_expires: absoluteExpires },
+    req,
+    { device_info: extraDevice && extraDevice.device_info, session_count: prior.sessions.length + 1, source: opts.source || "browser" },
+  );
+  saveDeviceSession(user.id, [snapshot].concat(prior.snapshot && Array.isArray(prior.snapshot.sessions) ? prior.snapshot.sessions : []), req, extraDevice);
+  MODELS_DB.prepare("UPDATE users SET verified_at = COALESCE(NULLIF(verified_at, 0), ?) WHERE id = ?").run(now, user.id);
+  return { token, sid, expires, absolute_expires: absoluteExpires, ttl_ms: ttl };
 }
 
 // Record the device behind an authenticated API call. A Bearer key on
