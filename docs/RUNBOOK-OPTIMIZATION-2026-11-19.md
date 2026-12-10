@@ -1105,8 +1105,8 @@ Gate: `pass_rate ≥ 0.90`, `injection_escapes = 0`, `p95 < provider timeout`, `
 | বিষয় | প্রমাণ | মান |
 |---|---|---|
 | Gateway | `GET http://127.0.0.1:5050/health` | `healthy:true`, `version:3.2.1` |
-| Models / agents | একই `/health` | `254` / `9` |
-| Dist == source | `sha256sum api.js dist/api.js` | `a42dc189…` (দুটোই এক) |
+| Models / agents | একই `/health` | `86` / `9` |
+| Dist == source | `sha256sum api.js dist/api.js` | `062a06a2…` (দুটোই এক) |
 | Done gates | §10.3 + syllabus PASS | ১৯ (row 1–19) |
 | Chat upload | `node tests/chat-upload-check.js` | `CHAT_UPLOAD_OK` 20/0; `.zombie/uploads` + provider parts |
 | MCP tools | `tools/list` | `101` |
@@ -1412,7 +1412,7 @@ node tests/api-line-audit-check.js        # API_LINE_AUDIT_OK pass=14 fail=0
 
 **Gate:** `node tests/release-ready-check.js` (exit 0, marker `RELEASE_READY_OK`)।
 
-**2026-12-02 recheck:** `GET /health` → `healthy:true`, `3.2.1`, `254` models, `9` agents; `api.js == dist/api.js` (`a42dc189…`), Caddyfile byte-equal; PLAN snapshot ও model count সংশোধিত। Stale suite retire করার পর release gate `44/0`; historical 45/0 §18-এ সংরক্ষিত।
+**2026-12-02 recheck:** `GET /health` → `healthy:true`, `3.2.1`, `86` models, `9` agents; `api.js == dist/api.js` (`062a06a2…`), Caddyfile byte-equal; PLAN snapshot ও model count সংশোধিত। Stale suite retire করার পর release gate `44/0`; historical 45/0 §18-এ সংরক্ষিত।
 
 ### 18.1 Gate behavior
 
